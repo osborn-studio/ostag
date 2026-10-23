@@ -206,6 +206,14 @@ async def _run_process(
 
     try:
         stdout, stderr = await asyncio.wait_for(exchange(), timeout=timeout_seconds)
+    except asyncio.CancelledError:
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass  # The child may exit between the check and the signal.
+        await proc.communicate()
+        raise
     except TimeoutError as exc:
         if proc.returncode is None:
             proc.kill()

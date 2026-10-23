@@ -29,6 +29,14 @@ class CodexCLIBackend:
             raise BackendError(
                 f"Codex CLI timed out after {self.config.agent_timeout_seconds}s."
             )
+        except asyncio.CancelledError:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass  # The child may exit between the check and the signal.
+            await proc.communicate()
+            raise
 
         out = stdout.decode("utf-8", errors="replace").strip()
         err = stderr.decode("utf-8", errors="replace").strip()
