@@ -8,9 +8,10 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
+from uuid import NAMESPACE_URL, uuid5
 
 from ostag.config import Settings
-from ostag.core.event import NormalizedEvent
+from ostag.core.event import ChatReply, NormalizedEvent
 from ostag.work_monitor.transport import TransportError
 
 AT_TAG_RE = re.compile(r"<at[^>]*>.*?</at>")
@@ -32,6 +33,8 @@ class FeishuAdapter:
         self._sdk_loop: asyncio.AbstractEventLoop | None = None
         self._bridge_ready = threading.Event()
         self._stop_requested = threading.Event()
+        self._handling: set[tuple[str, str]] = set()
+        self._recent: dict[tuple[str, str], None] = {}
 
     def prepare_brief_preview(self, scope, job_id: str, revision_id: str, *, page: int = 0):
         """Opt-in local preparation only; never send/reply via legacy transports.
@@ -217,9 +220,33 @@ class FeishuAdapter:
             return
         if await self._handle_copilot(event, runner):
             return
+        from ostag.core.runner import OSTagRunner
+
+        if event.platform == "feishu" and isinstance(runner, OSTagRunner):
+            await self._handle_chat(event, runner)
+            return
         reply = await runner.handle_event(event)
         if reply:
             await self.reply(event, reply)
+
+    async def _handle_chat(self, event: NormalizedEvent, runner: Any) -> None:
+        # Suppress in-flight and recent redeliveries on this adapter's loop.
+        # This bounded cache does not survive a restart.
+        key = (event.chat_id, event.message_id or event.event_id)
+        if key[1] and (key in self._handling or key in self._recent):
+            return
+        self._handling.add(key)
+        try:
+            async def deliver(reply: ChatReply) -> None:
+                await self.reply(event, reply.text)
+
+            await runner.handle_event(event, deliver=deliver)
+        finally:
+            self._handling.discard(key)
+            if key[1]:
+                self._recent[key] = None
+                if len(self._recent) > 2048:
+                    self._recent.pop(next(iter(self._recent)))
 
     async def _handle_monitor_card(self, event: NormalizedEvent, runner: Any) -> bool:
         service = getattr(runner, "work_monitor", None)
@@ -362,6 +389,7 @@ class FeishuAdapter:
             {
                 "msg_type": "text",
                 "content": json.dumps({"text": text}, ensure_ascii=False),
+                "uuid": str(uuid5(NAMESPACE_URL, f"{self.app_id}/reply/{event.message_id}")),
             }
         ).encode()
         url = f"{self.api_base_url}/open-apis/im/v1/messages/{event.message_id}/reply"
@@ -375,13 +403,17 @@ class FeishuAdapter:
             },
         )
         response = await asyncio.to_thread(_urlopen_json, req)
-        if response.get("code", 0) != 0:
-            code = int(response.get("code", -1))
+        code = response.get("code")
+        if type(code) is not int:
+            raise TransportError("Feishu reply acknowledgement missing")
+        if code != 0:
             raise TransportError(
                 f"Feishu rejected message: code={code}",
                 status_code=400,
                 transient=code in {99991663, 99991664},
             )
+        if not (response.get("data") or {}).get("message_id"):
+            raise TransportError("Feishu reply message ID missing")
 
     async def send_message(
         self, chat_id: str, text: str, *, delivery_id: str, chat_type: str = "group"

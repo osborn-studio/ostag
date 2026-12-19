@@ -174,6 +174,7 @@ class AutoBaseWorkflow:
         # Set by the runner before each handle() call so proposed receipts
         # anchor to the current run.
         self.current_run_id = ""
+        self.write_started = False
 
     def _propose_task_receipt(
         self,
@@ -510,6 +511,7 @@ class AutoBaseWorkflow:
 
         fields = json.dumps(default_requirement_fields(), ensure_ascii=False)
         try:
+            self.write_started = True
             created = await self.cli.json(
                 "base",
                 "+table-create",
@@ -615,6 +617,7 @@ class AutoBaseWorkflow:
     async def _write_rows(
         self, base_token: str, table_id: str, payload: dict[str, Any]
     ) -> dict[str, Any]:
+        self.write_started = True
         result = await self.requirements.batch_create(base_token, table_id, payload)
         return result.get("data", {}) if isinstance(result.get("data"), dict) else {}
 
@@ -641,6 +644,7 @@ class AutoBaseWorkflow:
     async def _update_record(
         self, base_token: str, table_id: str, record_id: str, patch: dict[str, Any]
     ) -> None:
+        self.write_started = True
         await self.requirements.batch_update(base_token, table_id, record_id, patch)
 
     async def _create_lark_task(
@@ -648,6 +652,7 @@ class AutoBaseWorkflow:
     ) -> dict[str, Any]:
         summary = record_title(record) or command.target
         description = record_description(record)
+        self.write_started = True
         result = await self.tasks.create_task(
             summary=summary[:200],
             description=description[:4000],

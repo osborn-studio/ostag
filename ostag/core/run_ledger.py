@@ -24,6 +24,7 @@ from ostag.core.event import NormalizedEvent
 from ostag.core.identity import Principal
 from ostag.core.safety import redact_secrets
 from ostag.core.schemas import (
+    TERMINAL_RUN_STATUSES,
     ActionReceipt,
     ApprovalDecision,
     Artifact,
@@ -463,7 +464,7 @@ class RunLedger:
             payload["detail"] = detail
         event_type = (
             "run_finished"
-            if status in ("succeeded", "failed", "cancelled")
+            if status in TERMINAL_RUN_STATUSES
             else "run_status_changed"
         )
         return self.append(

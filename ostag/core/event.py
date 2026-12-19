@@ -10,6 +10,17 @@ ChatType = Literal["private", "group"]
 
 
 @dataclass(frozen=True)
+class ChatReply:
+    text: str
+    status: Literal["succeeded", "failed", "cancelled", "unknown"] = "succeeded"
+    detail: str = ""
+
+    @classmethod
+    def unknown(cls, detail: str) -> ChatReply:
+        return cls("操作结果不明，请先核对记录，勿重复执行。", "unknown", detail)
+
+
+@dataclass(frozen=True)
 class NormalizedEvent:
     platform: Platform
     event_id: str
