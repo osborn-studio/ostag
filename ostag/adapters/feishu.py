@@ -241,6 +241,7 @@ class FeishuAdapter:
     def _chat_delivery(self) -> bool:
         return self.platform == "feishu" and (
             self.config.feishu_chat_stop_enabled or self.config.feishu_chat_reactions_enabled
+            or self.config.feishu_chat_stream_enabled
         )
 
     async def _handle_chat(self, event: NormalizedEvent, runner: Any) -> None:
@@ -251,19 +252,29 @@ class FeishuAdapter:
             return
         self._handling.add(key)
         reactions = _ChatReactions(self, event)
+        stream = None
+        if self.config.feishu_chat_stream_enabled and not self.config.dry_run and event.message_id:
+            from ostag.adapters.feishu_stream import FeishuCardStream
+
+            stream = FeishuCardStream(self, event.message_id)
         try:
             async def deliver(reply: ChatReply) -> None:
-                await self.reply(event, reply.text)
+                if not stream or not await stream.finish(reply.text):
+                    await self.reply(event, reply.text)
                 reactions.succeeded = reply.status == "succeeded"
 
-            await runner.handle_event(event, deliver=deliver, on_start=reactions.start)
+            await runner.handle_event(event, deliver=deliver, on_start=reactions.start, stream=stream)
         finally:
             self._handling.discard(key)
             if key[1]:
                 self._recent[key] = None
                 if len(self._recent) > 2048:
                     self._recent.pop(next(iter(self._recent)))
-            await reactions.finish()
+            try:
+                if stream:
+                    await stream.close()
+            finally:
+                await reactions.finish()
 
     async def _handle_monitor_card(self, event: NormalizedEvent, runner: Any) -> bool:
         service = getattr(runner, "work_monitor", None)
