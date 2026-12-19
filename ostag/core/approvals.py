@@ -411,11 +411,13 @@ class ApprovalService:
         )
         return reply.text
 
-    async def chat_reply(self, command: ReceiptCommand, **identity: Any) -> ChatReply:
+    async def chat_reply(
+        self, command: ReceiptCommand, *, strict: bool = False, **identity: Any,
+    ) -> ChatReply:
         try:
             result = await self.execute(command, **identity)
         except SchemaError as exc:
-            if exc.code == "apply_failed":
+            if strict and exc.code == "apply_failed":
                 return ChatReply.unknown(exc.code)
             return ChatReply(
                 f"OS Tag 无法执行 {command.verb}：{exc}。{exc.recovery_hint}", "failed", exc.code

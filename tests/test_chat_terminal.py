@@ -148,6 +148,17 @@ async def test_legacy_workflow_can_exceed_backend_deadline(tmp_path, platform, e
     assert terminal(runner, runner.last_run_id) == "succeeded"
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_unsafe_backend_error_only_changes_with_stop_enabled(tmp_path, enabled):
+    runner = cli_runner(
+        tmp_path, "raise SystemExit(2)", claude_unsafe_mode=True,
+        feishu_chat_stop_enabled=enabled,
+    )
+    reply = await runner.handle_event(event())
+    assert ("结果不明" if enabled else "当前通用问答后端暂时不可用") in reply
+    assert terminal(runner, runner.last_run_id) == ("unknown" if enabled else "failed")
+
+
 async def test_plain_stop_and_legacy_empty_output(tmp_path):
     runner = cli_runner(tmp_path, "pass", feishu_chat_stop_enabled=False)
     assert "finished without output" in await runner.handle_event(event())

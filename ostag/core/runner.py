@@ -374,6 +374,7 @@ class OSTagRunner:
             request.write_started = receipt_command.verb == "apply"
             result = await self.approvals.chat_reply(
                 receipt_command,
+                strict=request.strict,
                 principal=event.principal,
                 chat_id=event.chat_id,
             )
@@ -631,6 +632,6 @@ class OSTagRunner:
             env=self.config.env,
             error=error,
         )
-        if status == "error" and request.write_started:
+        if request.strict and status == "error" and request.write_started:
             return ChatReply.unknown("executor_write_unconfirmed")
         return ChatReply(reply, "succeeded" if status == "ok" else "failed", error or "")
