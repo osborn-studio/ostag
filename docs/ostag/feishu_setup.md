@@ -1,5 +1,8 @@
 # Feishu Setup
 
+For the isolated WebSocket and CardKit rehearsal, use the
+[飞书 P0 测试租户验证手册](feishu_p0_validation.md) with private local configuration.
+
 ## Create The App
 
 1. Open Feishu Open Platform and create an enterprise self-built app.
@@ -46,11 +49,12 @@ enterprise self-built app, or update the existing app. Record the returned app
 ID, but never paste the app secret, verification token, encrypt key, WebSocket
 ticket, or tenant token into tickets, logs, commands, or documentation.
 
-The minimum runtime permission set is:
+Use these permissions for basic messaging.
 
-- receive bot messages (`im:message.receive_v1`);
-- send/reply to messages as the app (`im:message`);
-- no Base, Drive, Calendar, Contact, or tenant-admin scopes unless another
+- Subscribe to `im.message.receive_v1` with `im:message.group_at_msg:readonly`
+  for group mentions and `im:message.p2p_msg:readonly` for direct messages.
+- Send and reply to messages as the app with `im:message:send_as_bot`.
+- Leave Base, Drive, Calendar, Contact, and tenant-admin scopes off unless another
   explicitly enabled OStag connector needs them.
 
 Configure the card callback as:
