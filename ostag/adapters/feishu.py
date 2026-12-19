@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import threading
 import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from ostag.config import Settings
 from ostag.core.event import ChatReply, NormalizedEvent
@@ -34,6 +36,10 @@ class FeishuAdapter:
         self._stop_requested = threading.Event()
         self._handling: set[tuple[str, str]] = set()
         self._recent: dict[tuple[str, str], None] = {}
+        self._bot_open_id = ""
+        self._cached_token = ""
+        self._token_deadline = 0.0
+        self._reaction_tasks: set[asyncio.Task[None]] = set()
 
     def prepare_brief_preview(self, scope, job_id: str, revision_id: str, *, page: int = 0):
         """Opt-in local preparation only; never send/reply via legacy transports.
@@ -207,6 +213,9 @@ class FeishuAdapter:
                 *(asyncio.wrap_future(item) for item in tuple(self._inflight)),
                 return_exceptions=True,
             )
+        if self._reaction_tasks:
+            # One shared grace period, even if many requests are cleaning up.
+            await asyncio.wait(tuple(self._reaction_tasks), timeout=0.5)
 
     async def _handle_live_event(self, data: Any, runner: Any) -> None:
         raw = data.raw if hasattr(data, "raw") else data
@@ -221,13 +230,18 @@ class FeishuAdapter:
             return
         from ostag.core.runner import OSTagRunner
 
-        if (event.platform == "feishu" and isinstance(runner, OSTagRunner)
-                and self.config.feishu_chat_stop_enabled):
+        if self._chat_delivery and isinstance(runner, OSTagRunner):
             await self._handle_chat(event, runner)
             return
         reply = await runner.handle_event(event)
         if reply:
             await self.reply(event, reply)
+
+    @property
+    def _chat_delivery(self) -> bool:
+        return self.platform == "feishu" and (
+            self.config.feishu_chat_stop_enabled or self.config.feishu_chat_reactions_enabled
+        )
 
     async def _handle_chat(self, event: NormalizedEvent, runner: Any) -> None:
         # Suppress in-flight and recent redeliveries on this adapter's loop.
@@ -236,17 +250,20 @@ class FeishuAdapter:
         if key[1] and (key in self._handling or key in self._recent):
             return
         self._handling.add(key)
+        reactions = _ChatReactions(self, event)
         try:
             async def deliver(reply: ChatReply) -> None:
                 await self.reply(event, reply.text)
+                reactions.succeeded = reply.status == "succeeded"
 
-            await runner.handle_event(event, deliver=deliver)
+            await runner.handle_event(event, deliver=deliver, on_start=reactions.start)
         finally:
             self._handling.discard(key)
             if key[1]:
                 self._recent[key] = None
                 if len(self._recent) > 2048:
                     self._recent.pop(next(iter(self._recent)))
+            await reactions.finish()
 
     async def _handle_monitor_card(self, event: NormalizedEvent, runner: Any) -> bool:
         service = getattr(runner, "work_monitor", None)
@@ -401,8 +418,8 @@ class FeishuAdapter:
                 "Content-Type": "application/json; charset=utf-8",
             },
         )
-        response = await asyncio.to_thread(_urlopen_json, req)
-        code = response.get("code", None if self.config.feishu_chat_stop_enabled else 0)
+        response = await self._authorized_json(req, token)
+        code = response.get("code", None if self._chat_delivery else 0)
         if type(code) is not int:
             raise TransportError("Feishu reply acknowledgement missing")
         if code != 0:
@@ -411,7 +428,7 @@ class FeishuAdapter:
                 status_code=400,
                 transient=code in {99991663, 99991664},
             )
-        if self.config.feishu_chat_stop_enabled and not (response.get("data") or {}).get("message_id"):
+        if self._chat_delivery and not (response.get("data") or {}).get("message_id"):
             raise TransportError("Feishu reply message ID missing")
 
     async def send_message(
@@ -446,7 +463,7 @@ class FeishuAdapter:
                 "Content-Type": "application/json; charset=utf-8",
             },
         )
-        response = await asyncio.to_thread(_urlopen_json, req)
+        response = await self._authorized_json(req, token)
         if response.get("code", 0) != 0:
             code = int(response.get("code", -1))
             raise TransportError(
@@ -490,7 +507,7 @@ class FeishuAdapter:
             },
         )
         try:
-            response = await asyncio.to_thread(_urlopen_json, req)
+            response = await self._authorized_json(req, token)
             if response.get("code", 0) != 0:
                 raise RuntimeError("Feishu rejected interactive card")
             data = response.get("data") or {}
@@ -501,7 +518,22 @@ class FeishuAdapter:
             )
             return None
 
+    async def _authorized_json(
+        self, req: urllib.request.Request, token: str, *, timeout: float | None = None,
+    ) -> dict[str, Any]:
+        options = {} if timeout is None else {"timeout": timeout}
+        result = await asyncio.to_thread(_urlopen_json, req, **options)
+        # A delayed rejection must not invalidate a newer token, nor replay a write.
+        if result.get("code") == 99991663 and token == self._cached_token:
+            self._cached_token = ""
+            self._token_deadline = 0.0
+        return result
+
     async def _tenant_access_token(self) -> str:
+        cache = self.platform == "feishu" and self.config.feishu_chat_reactions_enabled
+        now = asyncio.get_running_loop().time()
+        if cache and self._cached_token and now < self._token_deadline:
+            return self._cached_token
         body = json.dumps(
             {
                 "app_id": self.app_id,
@@ -517,8 +549,26 @@ class FeishuAdapter:
         data = await asyncio.to_thread(_urlopen_json, req)
         token = data.get("tenant_access_token")
         if not token:
-            raise RuntimeError(f"Failed to get tenant_access_token: {data}")
+            raise RuntimeError("Failed to get tenant_access_token")
+        ttl = data.get("expires_in", data.get("expire"))
+        if cache and type(ttl) is int and ttl > 60:
+            self._cached_token = token
+            self._token_deadline = now + ttl - 60
         return token
+
+    async def _bot_identity(self, token: str) -> str:
+        if not self._bot_open_id:
+            req = urllib.request.Request(
+                f"{self.api_base_url}/open-apis/bot/v3/info",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            result = await self._authorized_json(req, token, timeout=2)
+            identity = (result.get("bot") or {}).get("open_id")
+            if (type(result.get("code")) is not int or result["code"] != 0
+                    or not isinstance(identity, str) or not identity):
+                raise TransportError("Feishu bot identity unavailable")
+            self._bot_open_id = identity
+        return self._bot_open_id
 
 
 def _parse_content(content: Any) -> dict[str, Any]:
@@ -588,11 +638,104 @@ def strip_mentions(text: str, bot_name: str) -> str:
     return stripped or "请根据当前上下文给出下一步建议。"
 
 
-def _urlopen_json(req: urllib.request.Request) -> dict[str, Any]:
+class _ChatReactions:
+    """Serialize temporary reactions independently of execution and reply delivery."""
+
+    def __init__(self, adapter: FeishuAdapter, event: NormalizedEvent):
+        self.adapter = adapter
+        self.event = event
+        self.finished = asyncio.Event()
+        self.succeeded = False
+        self.task: asyncio.Task[None] | None = None
+
+    def start(self) -> None:
+        config = self.adapter.config
+        if (not config.feishu_chat_reactions_enabled or config.dry_run
+                or self.event.chat_type != "group" or not self.event.message_id):
+            return
+        raw = self.event.raw or {}
+        message = raw.get("event", raw).get("message", {})
+        mentions = message.get("mentions")
+        if isinstance(mentions, list) and mentions:
+            self.task = asyncio.create_task(self._run(mentions))
+            self.adapter._reaction_tasks.add(self.task)
+            self.task.add_done_callback(self.adapter._reaction_tasks.discard)
+
+    async def finish(self) -> None:
+        if self.task:
+            self.finished.set()
+            # Keep late cleanup alive without holding up the reply or shutdown.
+            await asyncio.wait({self.task}, timeout=0.4)
+
+    async def _run(self, mentions: list) -> None:
+        try:
+            async with asyncio.timeout(2):
+                token = await self.adapter._tenant_access_token()
+                identity = await self.adapter._bot_identity(token)
+            if not any(
+                isinstance(m, dict) and isinstance(m.get("id"), dict)
+                and m["id"].get("open_id") == identity for m in mentions
+            ):
+                return
+            # Even a late POST acknowledgement must be paired with its DELETE.
+            for emoji in ("Get", "OnIt"):
+                if self.finished.is_set():
+                    break
+                reaction_id = await self._change(token, emoji=emoji)
+                try:
+                    if emoji == "Get":
+                        try:
+                            await asyncio.wait_for(self.finished.wait(), 0.5)
+                        except TimeoutError:
+                            pass
+                    else:
+                        await self.finished.wait()
+                finally:
+                    # Only retry deletion of a known reaction owned by this request.
+                    try:
+                        await self._change(token, remove=reaction_id)
+                    except (OSError, TransportError):
+                        await asyncio.sleep(0.2)
+                        await self._change(token, remove=reaction_id)
+            if self.succeeded:
+                await self._change(token, emoji="DONE")
+        except Exception:
+            # Never log the response body or retry a possibly accepted POST.
+            logging.getLogger(__name__).warning("Feishu chat reaction unavailable")
+
+    async def _change(self, token: str, *, emoji: str = "", remove: str = "") -> str:
+        message_id = quote(self.event.message_id, safe="")
+        url = f"{self.adapter.api_base_url}/open-apis/im/v1/messages/{message_id}/reactions"
+        req = urllib.request.Request(
+            url + ("/" + quote(remove, safe="") if remove else ""),
+            method="DELETE" if remove else "POST",
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            data=None if remove else json.dumps({"reaction_type": {"emoji_type": emoji}}).encode(),
+        )
+        async with asyncio.timeout(3):
+            response = await self.adapter._authorized_json(req, token, timeout=2)
+        if type(response.get("code")) is not int or response["code"] != 0:
+            raise TransportError("Feishu reaction rejected")
+        if remove:
+            return ""
+        reaction_id = (response.get("data") or {}).get("reaction_id")
+        if not isinstance(reaction_id, str) or not reaction_id:
+            raise TransportError("Feishu reaction ID missing")
+        return reaction_id
+
+
+def _urlopen_json(req: urllib.request.Request, *, timeout: float = 20) -> dict[str, Any]:
     try:
-        with urllib.request.urlopen(req, timeout=20) as response:  # noqa: S310
+        with urllib.request.urlopen(req, timeout=timeout) as response:  # noqa: S310
             return json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
+        if exc.code in {400, 401}:
+            try:
+                data = json.loads(exc.read(4096))
+                if isinstance(data, dict) and data.get("code") == 99991663:
+                    return {"code": 99991663}
+            except (ValueError, OSError):
+                pass
         retry_after = exc.headers.get("Retry-After") if exc.headers else None
         raise TransportError(
             f"Feishu API HTTP {exc.code}",

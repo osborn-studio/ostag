@@ -300,6 +300,7 @@ class OSTagRunner:
     async def handle_event(
         self, event: NormalizedEvent, *,
         deliver: Callable[[ChatReply], Awaitable[None]] | None = None,
+        on_start: Callable[[], None] | None = None,
     ) -> str:
         direct = await self._direct_reply(event)
         if direct is not None:
@@ -313,6 +314,8 @@ class OSTagRunner:
         try:
             self.run_ledger.record_status(run.run_id, "running")
             self._active[run.run_id] = request
+            if on_start:
+                on_start()
             # Receipt execution owns its deadline. Cutting off apply here can
             # strand an acknowledged operation in the applying state.
             timeout = None
