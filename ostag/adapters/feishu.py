@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from ostag.adapters.feishu_history import FeishuHistory
 from ostag.adapters.feishu_inbox import FeishuInbox, InvalidFeishuEvent
 from ostag.config import Settings
 from ostag.core.event import ChatReply, NormalizedEvent
@@ -33,6 +34,7 @@ class FeishuAdapter:
         self._client: Any | None = None
         self._inflight: set[Any] = set()
         self._inbox: FeishuInbox | None = None
+        self._history: FeishuHistory | None = None
         self._ws_stop = threading.Event()
         self._sdk_loop: asyncio.AbstractEventLoop | None = None
         self._bridge_ready = threading.Event()
@@ -149,13 +151,27 @@ class FeishuAdapter:
                 f"{self.platform} live mode requires `uv sync --extra feishu` and valid app credentials."
             ) from exc
 
-        event_handler = (
+        builder = (
             lark.EventDispatcherHandler.builder("", self.verification_token)
             .register_p2_im_message_receive_v1(
                 lambda data: self._run_live_event_handler(data, runner)
             )
-            .build()
         )
+        history = None
+        if (self.platform == "feishu" and self.config.feishu_use_websocket
+                and not self.config.dry_run and self.config.feishu_chat_history_enabled
+                and self.config.feishu_chat_history_group_ids):
+            history = FeishuHistory(self)
+
+            def membership(data: Any) -> None:
+                history.observe(_live_payload(data))
+
+            builder.register_p2_im_chat_member_user_added_v1(membership)
+            builder.register_p2_im_chat_member_user_deleted_v1(membership)
+            builder.register_p2_im_chat_member_user_withdrawn_v1(membership)
+            builder.register_p2_im_chat_member_bot_added_v1(membership)
+            builder.register_p2_im_chat_member_bot_deleted_v1(membership)
+        event_handler = builder.build()
         log_level = getattr(lark.LogLevel, "ERROR", None)
         if log_level is None:
             raise RuntimeError(
@@ -199,8 +215,22 @@ class FeishuAdapter:
 
                 cli.on_reconnected = recover
                 recover()
+            if history and hasattr(cli, "on_reconnecting") and hasattr(cli, "on_reconnected"):
+                self._history = history
+                cli.on_reconnecting = history.disconnect
+
+                def reconnected() -> None:
+                    history.connect()
+                    if durable:
+                        recover()
+
+                cli.on_reconnected = reconnected
+                history.connect()
             cli.start()
         finally:
+            if history:
+                history.disconnect()
+                self._history = None
             # The SDK leaves receive/reconnect, ping and cache tasks on its
             # module loop. They must not resume when the supervisor restarts.
             if durable and sdk_loop is not None:
@@ -268,6 +298,8 @@ class FeishuAdapter:
     async def stop(self) -> None:
         self._ws_stop.set()
         self._stop_requested.set()
+        if self._history:
+            self._history.disconnect()
         client = self._client
         if client is not None:
             closer = getattr(client, "stop", None) or getattr(client, "close", None)
@@ -308,7 +340,10 @@ class FeishuAdapter:
         if self._chat_delivery and isinstance(runner, OSTagRunner):
             await self._handle_chat(event, runner)
             return
-        reply = await runner.handle_event(event)
+        if self._history and isinstance(runner, OSTagRunner):
+            reply = await runner.handle_event(event, read_history=self._history.read)
+        else:
+            reply = await runner.handle_event(event)
         if reply:
             await self.reply(event, reply)
 
@@ -338,7 +373,10 @@ class FeishuAdapter:
                     await self.reply(event, reply.text)
                 reactions.succeeded = reply.status == "succeeded"
 
-            await runner.handle_event(event, deliver=deliver, on_start=reactions.start, stream=stream)
+            await runner.handle_event(
+                event, deliver=deliver, on_start=reactions.start, stream=stream,
+                read_history=self._history.read if self._history else None,
+            )
         finally:
             self._handling.discard(key)
             if key[1]:

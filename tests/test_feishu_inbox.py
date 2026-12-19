@@ -118,6 +118,8 @@ async def main():
         audit_log=root/"audit.log", run_ledger_path=root/"ledger.jsonl", dry_run=False,
         backend="claude_cli", claude_bin=str(root/"cli"), feishu_app_id="app",
         feishu_app_secret="local", feishu_api_base_url=sys.argv[2], feishu_ws_inbox_enabled=True,
+        feishu_chat_history_enabled="history" in sys.argv,
+        feishu_chat_history_group_ids=("oc_demo_chat",),
     )
     stop = asyncio.Event()
     task = asyncio.create_task(FeishuAdapter(config, runner=OSTagRunner(config)).run(stop))
