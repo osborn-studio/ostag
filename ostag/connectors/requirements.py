@@ -10,6 +10,8 @@ from pathlib import Path
 from typing import Any, Callable, Protocol
 from urllib.parse import quote, urlencode
 
+from ostag.backends.process import owned_cli
+
 
 class RequirementTableConnector(Protocol):
     async def list_tables(self, base_token: str) -> dict[str, Any]: ...
@@ -308,17 +310,17 @@ class DwsCLI:
     async def json(self, *args: str) -> dict[str, Any]:
         if not self.argv:
             raise RuntimeError("DWS_CLI_BIN is empty.")
-        proc = await asyncio.create_subprocess_exec(
+        async with owned_cli(
             *self.argv,
             *args,
             cwd=self.cwd,
             env=dict(os.environ),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-        )
-        stdout, stderr = await asyncio.wait_for(
-            proc.communicate(), timeout=self.config.auto_base_cli_timeout_seconds
-        )
+        ) as proc:
+            stdout, stderr = await asyncio.wait_for(
+                proc.communicate(), timeout=self.config.auto_base_cli_timeout_seconds
+            )
         out = stdout.decode("utf-8", errors="replace").strip()
         err = stderr.decode("utf-8", errors="replace").strip()
         if proc.returncode != 0:

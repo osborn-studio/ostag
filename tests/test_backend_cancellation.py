@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
+import os
+import signal
 import sys
 from pathlib import Path
 
@@ -70,3 +73,59 @@ async def test_successful_child_output_is_preserved(
 ) -> None:
     backend = _backend(kind, tmp_path, monkeypatch, "print('completed normally')")
     assert await backend.run("hello") == "completed normally"
+
+
+@pytest.mark.parametrize("kind", ["claude", "codex", "runtime"])
+async def test_stop_signals_group_then_kills_stubborn_descendant(
+    kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The leader exits on TERM. Its child closes the streams and refuses to
+    # exit, so neither the leader's wait nor EOF proves the group is gone.
+    ready = tmp_path / "ready"
+    terminated = tmp_path / "term"
+    lock = tmp_path / "lock"
+    descendant = f"""
+import fcntl, os, signal, time
+from pathlib import Path
+handle = open({str(lock)!r}, 'w')
+fcntl.flock(handle, fcntl.LOCK_EX)
+signal.signal(signal.SIGTERM, lambda *_: Path({str(terminated)!r}).touch())
+Path({str(ready)!r}).write_text(str(os.getpid()))
+time.sleep(15)
+"""
+    script = f"""
+import subprocess, sys, time
+subprocess.Popen([sys.executable, '-c', {descendant!r}], stdout=subprocess.DEVNULL,
+                 stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+time.sleep(15)
+"""
+    backend = _backend(kind, tmp_path, monkeypatch, script)
+    task = asyncio.create_task(backend.run("hello"))
+    try:
+        async with asyncio.timeout(5):
+            while not ready.exists() or not ready.read_text():
+                await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=5)
+        assert terminated.exists()
+        with lock.open() as handle:
+            async with asyncio.timeout(1):
+                while True:
+                    try:
+                        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        await asyncio.sleep(0.01)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        if ready.exists() and ready.read_text() and lock.exists():
+            try:
+                with lock.open() as handle:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                try:
+                    os.kill(int(ready.read_text()), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass

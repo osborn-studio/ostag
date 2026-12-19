@@ -13,6 +13,7 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 from xml.etree import ElementTree
 
+from ostag.backends.process import owned_cli
 from ostag.config import Settings
 from ostag.connectors.requirements import (
     DwsCLI,
@@ -130,17 +131,17 @@ class LarkCLI:
         return env
 
     async def json(self, *args: str) -> dict[str, Any]:
-        proc = await asyncio.create_subprocess_exec(
+        async with owned_cli(
             self.config.lark_cli_bin,
             *args,
             cwd=self.cwd,
             env=self.subprocess_env(),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-        )
-        stdout, stderr = await asyncio.wait_for(
-            proc.communicate(), timeout=self.config.auto_base_cli_timeout_seconds
-        )
+        ) as proc:
+            stdout, stderr = await asyncio.wait_for(
+                proc.communicate(), timeout=self.config.auto_base_cli_timeout_seconds
+            )
         out = stdout.decode("utf-8", errors="replace").strip()
         err = stderr.decode("utf-8", errors="replace").strip()
         if proc.returncode != 0:

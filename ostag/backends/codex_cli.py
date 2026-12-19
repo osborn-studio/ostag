@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 
 from ostag.backends.base import BackendError
+from ostag.backends.process import owned_cli
 from ostag.config import Settings
 from ostag.core.safety import scrub_environment
 
@@ -13,30 +14,20 @@ class CodexCLIBackend:
 
     async def run(self, prompt: str) -> str:
         cmd = build_codex_command(self.config, prompt)
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            env=scrub_environment(extra=self.config.env_scrub_extra),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
         try:
-            stdout, stderr = await asyncio.wait_for(
-                proc.communicate(), timeout=self.config.agent_timeout_seconds
-            )
+            async with owned_cli(
+                *cmd,
+                env=scrub_environment(extra=self.config.env_scrub_extra),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            ) as proc:
+                stdout, stderr = await asyncio.wait_for(
+                    proc.communicate(), timeout=self.config.agent_timeout_seconds
+                )
         except TimeoutError:
-            proc.kill()
-            await proc.communicate()
             raise BackendError(
                 f"Codex CLI timed out after {self.config.agent_timeout_seconds}s."
             )
-        except asyncio.CancelledError:
-            if proc.returncode is None:
-                try:
-                    proc.kill()
-                except ProcessLookupError:
-                    pass  # The child may exit between the check and the signal.
-            await proc.communicate()
-            raise
 
         out = stdout.decode("utf-8", errors="replace").strip()
         err = stderr.decode("utf-8", errors="replace").strip()
@@ -44,7 +35,9 @@ class CodexCLIBackend:
             raise BackendError(
                 f"Codex CLI exited {proc.returncode}: {(err or out)[-3000:]}"
             )
-        return out or "Codex CLI finished without output."
+        if not out:
+            raise BackendError("Codex CLI finished without output.")
+        return out
 
 
 def build_codex_command(config: Settings, prompt: str) -> list[str]:
