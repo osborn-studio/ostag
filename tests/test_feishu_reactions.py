@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from ostag.adapters.feishu import FeishuAdapter
+from ostag.work_monitor.transport import TransportError
 from tests.test_chat_terminal import cli_runner, terminal, wait_for_file
 
 
@@ -26,10 +27,11 @@ async def chat(tmp_path, code, *, mode="", enabled=True):
         )
         body = json.loads(await reader.readexactly(length) or b"{}")
         response = {"code": 0}
+        status = b"200 OK"
         if path.endswith("/tenant_access_token/internal"):
             response["tenant_access_token"] = "token"
             response["expire"] = 3600
-            if mode == "cache":
+            if mode == "cache" or mode.startswith("expired"):
                 calls.append("auth")
         elif path == "/open-apis/bot/v3/info":
             response["bot"] = {"open_id": "ou_bot"}
@@ -40,7 +42,11 @@ async def chat(tmp_path, code, *, mode="", enabled=True):
         elif (method, path) == ("POST", base + "/reply"):
             calls.append("reply")
             replied.set()
-            if mode == "lost":
+            if mode in {"expired-reply", "expired-http"}:
+                response = {"code": 99991663}
+                if mode == "expired-http":
+                    status = b"400 Bad Request"
+            elif mode == "lost":
                 response = None
             else:
                 response["data"] = {"message_id": "reply-id"}
@@ -48,7 +54,9 @@ async def chat(tmp_path, code, *, mode="", enabled=True):
             emoji = body["reaction_type"]["emoji_type"]
             calls.append(emoji)
             (tmp_path / emoji).touch()
-            if mode == "denied":
+            if mode == "expired-reaction":
+                response = {"code": 99991663}
+            elif mode == "denied":
                 response = {"code": 99991672}
             else:
                 if mode == "late":
@@ -64,7 +72,7 @@ async def chat(tmp_path, code, *, mode="", enabled=True):
             calls.append(f"unexpected {method} {path}")
         if response is not None:
             writer.write(
-                b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" + json.dumps(response).encode()
+                b"HTTP/1.1 " + status + b"\r\nConnection: close\r\n\r\n" + json.dumps(response).encode()
             )
             await writer.drain()
         writer.close()
@@ -165,8 +173,36 @@ async def test_slow_reaction_cleanup_does_not_block_shutdown(tmp_path):
     code = after(tmp_path, "Get") + "print('answer')"
     async with chat(tmp_path, code, mode="slow") as (adapter, runner, raw, calls):
         await asyncio.wait_for(adapter._handle_live_event(raw, runner), 3)
-        await adapter.stop()
+        await asyncio.wait_for(adapter.stop(), 1.5)
         assert adapter._reaction_tasks and calls[-1] == "remove Get"
         (tmp_path / "release").touch()
         await asyncio.gather(*adapter._reaction_tasks)
         assert calls[-1] == "DONE"
+
+
+async def test_shutdown_drains_reactions_that_finish_during_grace_period(tmp_path):
+    code = after(tmp_path, "Get") + "print('answer')"
+    async with chat(tmp_path, code, mode="slow") as (adapter, runner, raw, calls):
+        await adapter._handle_live_event(raw, runner)
+        stopping = asyncio.create_task(adapter.stop())
+        await asyncio.sleep(0)
+        assert not stopping.done()
+        (tmp_path / "release").touch()
+        await stopping
+        assert not adapter._reaction_tasks and calls[-1] == "DONE"
+
+
+@pytest.mark.parametrize("mode", ["expired-reply", "expired-http", "expired-reaction"])
+async def test_expired_token_invalidated_without_replaying_post(tmp_path, mode):
+    code = after(tmp_path, "Get") + "print('answer')"
+    async with chat(tmp_path, code, mode=mode) as (adapter, runner, raw, calls):
+        if mode == "expired-reaction":
+            await adapter._handle_live_event(raw, runner)
+            await adapter._tenant_access_token()
+            assert calls.count("auth") == 2
+            assert [call for call in calls if call != "auth"] == ["Get", "reply"]
+        else:
+            with pytest.raises(TransportError):
+                await adapter.reply(await adapter.normalize_event(raw), "answer")
+            await adapter._tenant_access_token()
+            assert calls == ["auth", "reply", "auth"]

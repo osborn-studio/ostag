@@ -213,6 +213,9 @@ class FeishuAdapter:
                 *(asyncio.wrap_future(item) for item in tuple(self._inflight)),
                 return_exceptions=True,
             )
+        if self._reaction_tasks:
+            # One shared grace period, even if many requests are cleaning up.
+            await asyncio.wait(tuple(self._reaction_tasks), timeout=0.5)
 
     async def _handle_live_event(self, data: Any, runner: Any) -> None:
         raw = data.raw if hasattr(data, "raw") else data
@@ -415,7 +418,7 @@ class FeishuAdapter:
                 "Content-Type": "application/json; charset=utf-8",
             },
         )
-        response = await asyncio.to_thread(_urlopen_json, req)
+        response = await self._authorized_json(req, token)
         code = response.get("code", None if self._chat_delivery else 0)
         if type(code) is not int:
             raise TransportError("Feishu reply acknowledgement missing")
@@ -460,7 +463,7 @@ class FeishuAdapter:
                 "Content-Type": "application/json; charset=utf-8",
             },
         )
-        response = await asyncio.to_thread(_urlopen_json, req)
+        response = await self._authorized_json(req, token)
         if response.get("code", 0) != 0:
             code = int(response.get("code", -1))
             raise TransportError(
@@ -504,7 +507,7 @@ class FeishuAdapter:
             },
         )
         try:
-            response = await asyncio.to_thread(_urlopen_json, req)
+            response = await self._authorized_json(req, token)
             if response.get("code", 0) != 0:
                 raise RuntimeError("Feishu rejected interactive card")
             data = response.get("data") or {}
@@ -514,6 +517,17 @@ class FeishuAdapter:
                 destination_id, fallback_text, chat_type=chat_type, delivery_id=delivery_id
             )
             return None
+
+    async def _authorized_json(
+        self, req: urllib.request.Request, token: str, *, timeout: float | None = None,
+    ) -> dict[str, Any]:
+        options = {} if timeout is None else {"timeout": timeout}
+        result = await asyncio.to_thread(_urlopen_json, req, **options)
+        # A delayed rejection must not invalidate a newer token, nor replay a write.
+        if result.get("code") == 99991663 and token == self._cached_token:
+            self._cached_token = ""
+            self._token_deadline = 0.0
+        return result
 
     async def _tenant_access_token(self) -> str:
         cache = self.platform == "feishu" and self.config.feishu_chat_reactions_enabled
@@ -548,7 +562,7 @@ class FeishuAdapter:
                 f"{self.api_base_url}/open-apis/bot/v3/info",
                 headers={"Authorization": f"Bearer {token}"},
             )
-            result = await asyncio.to_thread(_urlopen_json, req, timeout=2)
+            result = await self._authorized_json(req, token, timeout=2)
             identity = (result.get("bot") or {}).get("open_id")
             if (type(result.get("code")) is not int or result["code"] != 0
                     or not isinstance(identity, str) or not identity):
@@ -699,7 +713,7 @@ class _ChatReactions:
             data=None if remove else json.dumps({"reaction_type": {"emoji_type": emoji}}).encode(),
         )
         async with asyncio.timeout(3):
-            response = await asyncio.to_thread(_urlopen_json, req, timeout=2)
+            response = await self.adapter._authorized_json(req, token, timeout=2)
         if type(response.get("code")) is not int or response["code"] != 0:
             raise TransportError("Feishu reaction rejected")
         if remove:
@@ -715,6 +729,13 @@ def _urlopen_json(req: urllib.request.Request, *, timeout: float = 20) -> dict[s
         with urllib.request.urlopen(req, timeout=timeout) as response:  # noqa: S310
             return json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
+        if exc.code in {400, 401}:
+            try:
+                data = json.loads(exc.read(4096))
+                if isinstance(data, dict) and data.get("code") == 99991663:
+                    return {"code": 99991663}
+            except (ValueError, OSError):
+                pass
         retry_after = exc.headers.get("Retry-After") if exc.headers else None
         raise TransportError(
             f"Feishu API HTTP {exc.code}",
