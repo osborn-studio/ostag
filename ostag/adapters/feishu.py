@@ -36,6 +36,10 @@ class FeishuAdapter:
         self._stop_requested = threading.Event()
         self._handling: set[tuple[str, str]] = set()
         self._recent: dict[tuple[str, str], None] = {}
+        self._bot_open_id = ""
+        self._cached_token = ""
+        self._token_deadline = 0.0
+        self._reaction_tasks: set[asyncio.Task[None]] = set()
 
     def prepare_brief_preview(self, scope, job_id: str, revision_id: str, *, page: int = 0):
         """Opt-in local preparation only; never send/reply via legacy transports.
@@ -512,6 +516,10 @@ class FeishuAdapter:
             return None
 
     async def _tenant_access_token(self) -> str:
+        cache = self.platform == "feishu" and self.config.feishu_chat_reactions_enabled
+        now = asyncio.get_running_loop().time()
+        if cache and self._cached_token and now < self._token_deadline:
+            return self._cached_token
         body = json.dumps(
             {
                 "app_id": self.app_id,
@@ -527,8 +535,26 @@ class FeishuAdapter:
         data = await asyncio.to_thread(_urlopen_json, req)
         token = data.get("tenant_access_token")
         if not token:
-            raise RuntimeError(f"Failed to get tenant_access_token: {data}")
+            raise RuntimeError("Failed to get tenant_access_token")
+        ttl = data.get("expires_in", data.get("expire"))
+        if cache and type(ttl) is int and ttl > 60:
+            self._cached_token = token
+            self._token_deadline = now + ttl - 60
         return token
+
+    async def _bot_identity(self, token: str) -> str:
+        if not self._bot_open_id:
+            req = urllib.request.Request(
+                f"{self.api_base_url}/open-apis/bot/v3/info",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            result = await asyncio.to_thread(_urlopen_json, req, timeout=2)
+            identity = (result.get("bot") or {}).get("open_id")
+            if (type(result.get("code")) is not int or result["code"] != 0
+                    or not isinstance(identity, str) or not identity):
+                raise TransportError("Feishu bot identity unavailable")
+            self._bot_open_id = identity
+        return self._bot_open_id
 
 
 def _parse_content(content: Any) -> dict[str, Any]:
@@ -615,23 +641,28 @@ class _ChatReactions:
             return
         raw = self.event.raw or {}
         message = raw.get("event", raw).get("message", {})
-        name = config.bot_name.strip().casefold()
         mentions = message.get("mentions")
-        if name and isinstance(mentions, list) and any(
-            isinstance(m, dict) and str(m.get("name", "")).strip().casefold() == name
-            for m in mentions
-        ):
-            self.task = asyncio.create_task(self._run())
+        if isinstance(mentions, list) and mentions:
+            self.task = asyncio.create_task(self._run(mentions))
+            self.adapter._reaction_tasks.add(self.task)
+            self.task.add_done_callback(self.adapter._reaction_tasks.discard)
 
     async def finish(self) -> None:
         if self.task:
             self.finished.set()
-            await asyncio.shield(self.task)
+            # Keep late cleanup alive without holding up the reply or shutdown.
+            await asyncio.wait({self.task}, timeout=0.4)
 
-    async def _run(self) -> None:
+    async def _run(self, mentions: list) -> None:
         try:
             async with asyncio.timeout(2):
                 token = await self.adapter._tenant_access_token()
+                identity = await self.adapter._bot_identity(token)
+            if not any(
+                isinstance(m, dict) and isinstance(m.get("id"), dict)
+                and m["id"].get("open_id") == identity for m in mentions
+            ):
+                return
             # Even a late POST acknowledgement must be paired with its DELETE.
             for emoji in ("Get", "OnIt"):
                 if self.finished.is_set():

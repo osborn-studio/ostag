@@ -28,6 +28,13 @@ async def chat(tmp_path, code, *, mode="", enabled=True):
         response = {"code": 0}
         if path.endswith("/tenant_access_token/internal"):
             response["tenant_access_token"] = "token"
+            response["expire"] = 3600
+            if mode == "cache":
+                calls.append("auth")
+        elif path == "/open-apis/bot/v3/info":
+            response["bot"] = {"open_id": "ou_bot"}
+            if mode == "cache":
+                calls.append("identity")
         elif "Authorization: Bearer token" not in headers:
             calls.append("unauthorized")
         elif (method, path) == ("POST", base + "/reply"):
@@ -49,6 +56,8 @@ async def chat(tmp_path, code, *, mode="", enabled=True):
                 response["data"] = {"reaction_id": f"own/{emoji}"}
         elif method == "DELETE" and path.startswith(base + "/reactions/own%2F"):
             calls.append("remove " + path.split("%2F")[1])
+            if mode == "slow":
+                await wait_for_file(tmp_path / "release")
             if mode == "retry" and calls[-1] == "remove OnIt" and calls.count("remove OnIt") == 1:
                 response = None
         else:
@@ -129,7 +138,7 @@ async def test_no_reactions_for_other_messages(tmp_path, skip):
         adapter, runner, raw, calls = ctx
         message = raw["event"]["message"]
         if skip == "other":
-            message["mentions"][0]["name"] = "someone else"
+            message["mentions"][0]["id"]["open_id"] = "ou_same_name"
             message["content"] = '{"text":"@_user_1 hello"}'
         if skip == "private":
             message["chat_type"] = "p2p"
@@ -137,3 +146,27 @@ async def test_no_reactions_for_other_messages(tmp_path, skip):
             message["content"] = '{"text":"@_user_1 /stop"}'
         await adapter._handle_live_event(raw, runner)
         assert calls == ["reply"]
+
+
+async def test_renamed_bot_uses_cached_identity_and_expiring_token(tmp_path):
+    code = after(tmp_path, "Get") + "print('answer')"
+    async with chat(tmp_path, code, mode="cache") as (adapter, runner, raw, calls):
+        raw["event"]["message"]["mentions"][0]["name"] = "renamed"
+        await adapter._handle_live_event(raw, runner)
+        assert calls == ["auth", "identity", "Get", "reply", "remove Get", "DONE"]
+        assert await adapter._bot_identity(await adapter._tenant_access_token()) == "ou_bot"
+        assert calls.count("identity") == calls.count("auth") == 1
+        adapter._token_deadline = 0
+        await adapter._tenant_access_token()
+        assert calls.count("auth") == 2
+
+
+async def test_slow_reaction_cleanup_does_not_block_shutdown(tmp_path):
+    code = after(tmp_path, "Get") + "print('answer')"
+    async with chat(tmp_path, code, mode="slow") as (adapter, runner, raw, calls):
+        await asyncio.wait_for(adapter._handle_live_event(raw, runner), 3)
+        await adapter.stop()
+        assert adapter._reaction_tasks and calls[-1] == "remove Get"
+        (tmp_path / "release").touch()
+        await asyncio.gather(*adapter._reaction_tasks)
+        assert calls[-1] == "DONE"
