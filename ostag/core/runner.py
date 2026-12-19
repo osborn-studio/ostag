@@ -591,20 +591,24 @@ class OSTagRunner:
                     return ChatReply(reply, "blocked", str(exc))
                 return ChatReply(reply, "failed", exc.code)
 
-        # Only generic Q&A may consult chat history. Keep it out of command
-        # routing, write workflows, memory, and the ledger's input records.
-        history = None
-        if event.platform == "feishu" and self.config.feishu_chat_history_enabled:
-            history = await request.read_history(event) if request.read_history else ChatHistory()
-        prompt = build_chat_prompt(PromptContext(
-            event=event, user_text=text, mfs_context=context_text,
-            history=history.text if history else "",
-        ))
-        request.write_started = (
+        # Never fetch other members' text for an executor that can act on it.
+        writable_backend = (
             self.config.backend == "kimi_cli"
             or (self.config.backend == "claude_cli" and self.config.claude_unsafe_mode)
             or (self.config.backend == "codex_cli" and self.config.codex_unsafe_mode)
         )
+        history = None
+        if (event.platform == "feishu" and self.config.feishu_chat_history_enabled
+                and event.chat_type == "group"
+                and event.chat_id in self.config.feishu_chat_history_group_ids):
+            history = ChatHistory()
+            if not writable_backend and request.read_history:
+                history = await request.read_history(event)
+        prompt = build_chat_prompt(PromptContext(
+            event=event, user_text=text, mfs_context=context_text,
+            history=history.text if history else "",
+        ))
+        request.write_started = writable_backend
         try:
             stream = request.stream
             if stream and hasattr(self.backend, "run_stream"):

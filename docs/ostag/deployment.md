@@ -52,20 +52,24 @@ backend is approved to process those messages.
 
 Only generic Q&A with a verified bot mention can read history. A matching join
 on this connection and a current open ID on the first 100-member page are both
-required. Old members, missing join evidence, known exits, ambiguous rejoins,
+required. Kimi CLI always skips history. Claude CLI and Codex CLI skip history
+when their respective unsafe mode is enabled.
+Old members, missing join evidence, known exits, ambiguous rejoins,
 restarts, connection gaps and failed checks fall back to the current message.
+Malformed membership events invalidate evidence only in the identified group.
 Feishu's member list has no join time. A silently lost exit **and** rejoin
 cannot be detected from the list alone. Disable the pilot on suspected event
-loss. Other groups and direct messages always use the current message.
+loss. Other groups and direct messages use the current message without adding
+a history notice.
 
 The reader takes one page each from the current thread (when present) and
 recent group messages within a four-second budget. Feishu cannot time-filter
 thread responses. OStag filters locally before decoding text, using only
 messages after the observed join and before the request, within 30 minutes.
 It sends at most 20 text excerpts and 4,000 characters in total, prioritizing
-the thread. Replies show counts and the earliest included time in Beijing
-time, or state that no chat history was used. History is never used to route
-commands or authorize writes.
+the thread. In approved groups, replies show counts and the earliest included
+time in Beijing time, or state that no chat history was used. History is never
+used to route commands or authorize writes.
 
 ## Release Check
 

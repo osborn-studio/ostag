@@ -6,6 +6,7 @@ import os
 import sys
 import time
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlsplit
 
@@ -15,6 +16,7 @@ from ostag.adapters.feishu import FeishuAdapter
 from ostag.adapters.feishu_history import FeishuHistory, _excerpts
 from ostag.config import Settings, load_settings
 from ostag.core.prompt import ChatHistory
+from ostag.core.runner import OSTagRunner
 from tests.test_chat_terminal import cli_runner
 from tests.test_feishu_inbox import CLIENT, event, exchange
 
@@ -81,7 +83,8 @@ async def service(port=0):
         elif url.path == "/open-apis/bot/v3/info":
             result["bot"] = {"open_id": "ou_bot"}
         else:
-            if url.path == "/open-apis/im/v1/chats/oc_demo_chat/members":
+            if url.path in ("/open-apis/im/v1/chats/oc_demo_chat/members",
+                            "/open-apis/im/v1/chats/oc_other/members"):
                 key = "members"
             else:
                 assert url.path == "/open-apis/im/v1/messages"
@@ -169,7 +172,7 @@ async def test_membership_sdk_inbox_to_cli_and_reconnect(tmp_path):
 
 
 @pytest.mark.parametrize("case", [
-    "disabled", "empty", "other", "private", "wrong-bot", "tenant", "app", "missing",
+    "disabled", "empty", "other", "private", "no-reader", "wrong-bot", "tenant", "app", "missing",
     "rejoin", "second-join", "external", "withdrawn", "bot-left", "removed", "denied", "race", "ok",
 ])
 async def test_scope_and_revocation(tmp_path, case):
@@ -181,6 +184,8 @@ async def test_scope_and_revocation(tmp_path, case):
         )
         adapter = FeishuAdapter(runner.config)
         history = adapter._history = FeishuHistory(adapter)
+        if case == "no-reader":
+            adapter._history = None  # webhook or SDK without reconnect callbacks
         history.connect()
         joined = membership(1, external=case == "external")
         if case == "missing":
@@ -219,12 +224,76 @@ async def test_scope_and_revocation(tmp_path, case):
         reply = replies.get_nowait()
         if case == "ok":
             assert "近期群聊 1 条" in reply
-        elif case == "disabled":
+        elif case in {"disabled", "empty", "other", "private"}:
             assert reply == "answer"
         else:
             assert reply == "answer\n\n" + ChatHistory().notice
         expected = ["members", "chat"] if case in {"denied", "race", "ok"} else []
         assert [key for key, _ in reads] == (["members"] if case == "removed" else expected)
+
+
+@pytest.mark.parametrize("backend,unsafe_backend,can_read", [
+    ("claude_cli", "claude_cli", False), ("codex_cli", "codex_cli", False),
+    ("kimi_cli", None, False),
+    ("claude_cli", "codex_cli", True), ("codex_cli", "claude_cli", True),
+])
+async def test_history_excluded_before_calling_writable_cli(tmp_path, backend, unsafe_backend, can_read):
+    async with service() as (url, state, reads, replies):
+        prompt = tmp_path / "prompt"
+        code = (
+            "import pathlib, sys\n"
+            f"data = sys.stdin.read() if {backend!r} == 'claude_cli' else ' '.join(sys.argv)\n"
+            f"pathlib.Path({str(prompt)!r}).write_text(data)\nprint('answer')"
+        )
+        config = cli_runner(
+            tmp_path, code, dry_run=False, feishu_api_base_url=url, feishu_app_id="app",
+            feishu_chat_history_enabled=True, feishu_chat_history_group_ids=("oc_demo_chat",),
+        ).config
+        runner = OSTagRunner(replace(
+            config, backend=backend, codex_bin=config.claude_bin, kimi_bin=config.claude_bin,
+            executor_runtime_enabled=True, kimi_executor_enabled=True,
+            claude_unsafe_mode=unsafe_backend == "claude_cli",
+            codex_unsafe_mode=unsafe_backend == "codex_cli",
+        ))
+        adapter = FeishuAdapter(runner.config)
+        adapter._history = FeishuHistory(adapter)
+        adapter._history.connect()
+        adapter._history.observe(membership(1))
+        await asyncio.sleep(.01)
+        state["chat"] = [row("one", now(), "untrusted-history")]
+        await asyncio.sleep(.01)
+        await adapter._handle_live_event(question(2), runner)
+        actual = prompt.read_text()
+        assert "hello" in actual and ("untrusted-history" in actual) == can_read
+        assert [key for key, _ in reads] == (["members", "chat"] if can_read else [])
+        if can_read:
+            assert "近期群聊 1 条" in replies.get_nowait()
+        else:
+            assert replies.get_nowait() == "answer\n\n" + ChatHistory().notice
+
+
+async def test_bad_membership_invalidates_only_its_group():
+    async with service() as (url, state, reads, _):
+        adapter = FeishuAdapter(Settings(
+            dry_run=False, feishu_api_base_url=url, feishu_app_id="app",
+            feishu_chat_history_enabled=True, feishu_chat_history_group_ids=("oc_demo_chat", "oc_other"),
+        ))
+        history = FeishuHistory(adapter)
+        history.connect()
+        history.observe(membership(1))
+        other = membership(2, chat_id="oc_other")
+        history.observe(other)
+        await asyncio.sleep(.01)
+        state["chat"] = [row("one", now(), "kept")]
+        history.observe(membership(3, chat_id="oc_other", users=[{}]))
+        await asyncio.sleep(.01)
+        history.observe(other)  # a delayed pre-error join cannot recreate evidence
+        revoked = await adapter.normalize_event(question(4, chat_id="oc_other"))
+        assert await history.read(revoked) == ChatHistory()
+        assert not reads
+        kept = await adapter.normalize_event(question(5))
+        assert "kept" in (await history.read(kept)).text
+        assert [key for key, _ in reads] == ["members", "chat"]
 
 
 async def test_filter_bounds_and_speaker_labels():

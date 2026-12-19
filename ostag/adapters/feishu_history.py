@@ -34,34 +34,42 @@ class FeishuHistory:
         self.groups = adapter.config.feishu_chat_history_group_ids
         # The SDK dispatches on a different thread from the runner.
         self._lock = threading.Lock()
-        self._since = 0
+        self._since: dict[str, int] = {}
         self._joins: dict[tuple[str, str, str], tuple[str, int] | None] = {}
 
     def connect(self) -> None:
         with self._lock:
             self._joins.clear()
-            self._since = _now()
+            self._since = dict.fromkeys(self.groups, _now())
 
     def disconnect(self) -> None:
         with self._lock:
-            self._since = 0
+            self._since.clear()
             self._joins.clear()
+
+    def _invalidate_group(self, chat: str) -> None:
+        # Called under the SDK/runner lock. Reject delayed joins from before
+        # the gap, including those in the same millisecond as the reset.
+        self._since[chat] = _now() + 1
+        self._joins = {key: value for key, value in self._joins.items() if key[1] != chat}
 
     def observe(self, raw: dict) -> None:
         """Accept only an unambiguous join observed on this SDK connection."""
+        event = raw.get("event") if isinstance(raw, dict) else None
+        chat = event.get("chat_id") if isinstance(event, dict) else None
         with self._lock:
-            if not self._since:
+            if not isinstance(chat, str) or chat not in self._since:
                 return
             try:
-                header, event = raw["header"], raw["event"]
-                chat = event["chat_id"]
-                if chat not in self.groups or header["app_id"] != self.adapter.app_id:
+                header = raw["header"]
+                if header["app_id"] != self.adapter.app_id:
                     return
                 tenant, kind, event_id = header["tenant_key"], header["event_type"], header["event_id"]
                 if kind.startswith("im.chat.member.bot."):
-                    self._joins = {k: v for k, v in self._joins.items() if k[1] != chat}
+                    self._invalidate_group(chat)
                     return
                 now = _now()
+                since = max(self._since[chat], now - WINDOW_MS)
                 if event.get("external") is not False or not (tenant and event_id and event["users"]):
                     raise ValueError
                 for user in event["users"]:
@@ -73,15 +81,14 @@ class FeishuHistory:
                     # until a new session. An exact redelivery is idempotent.
                     previous = self._joins.get(key)
                     if (kind != "im.chat.member.user.added_v1"
-                            or not max(self._since, now - WINDOW_MS) <= int(header["create_time"]) <= now):
+                            or not since <= int(header["create_time"]) <= now):
                         self._joins[key] = None
                     elif key not in self._joins:
                         self._joins[key] = (event_id, now)
                     elif previous and previous[0] != event_id:
                         self._joins[key] = None
-            except (KeyError, TypeError, ValueError, AttributeError):
-                self._joins.clear()
-                self._since = _now()
+            except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
+                self._invalidate_group(chat)
 
     async def read(self, event: NormalizedEvent) -> ChatHistory:
         if event.chat_id not in self.groups or event.chat_type != "group" or not event.raw:
