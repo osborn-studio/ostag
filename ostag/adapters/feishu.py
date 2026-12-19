@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import re
+import sqlite3
 import threading
 import urllib.error
 import urllib.request
@@ -11,6 +12,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from ostag.adapters.feishu_inbox import FeishuInbox
 from ostag.config import Settings
 from ostag.core.event import ChatReply, NormalizedEvent
 from ostag.work_monitor.transport import TransportError
@@ -30,6 +32,7 @@ class FeishuAdapter:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._client: Any | None = None
         self._inflight: set[Any] = set()
+        self._inbox: FeishuInbox | None = None
         self._ws_stop = threading.Event()
         self._sdk_loop: asyncio.AbstractEventLoop | None = None
         self._bridge_ready = threading.Event()
@@ -154,6 +157,17 @@ class FeishuAdapter:
             raise RuntimeError(
                 "Feishu SDK must provide ERROR log level; refusing ticket-bearing logs"
             )
+        try:
+            from lark_oapi.ws.client import loop as sdk_loop
+        except ImportError:
+            sdk_loop = None
+        durable = (self.platform == "feishu" and self.config.feishu_use_websocket
+                   and self.config.feishu_ws_inbox_enabled and not self.config.dry_run)
+        if durable and sdk_loop is not None:
+            if sdk_loop is self._loop or sdk_loop.is_running() or sdk_loop.is_closed():
+                raise RuntimeError("Feishu requires a dedicated SDK bridge loop")
+            asyncio.set_event_loop(sdk_loop)
+            existing = asyncio.all_tasks(sdk_loop)
         cli = lark.ws.Client(
             self.app_id,
             self.app_secret,
@@ -161,25 +175,76 @@ class FeishuAdapter:
             # INFO logs include the short-lived WebSocket endpoint ticket.
             log_level=log_level,
             domain=self.api_base_url,
+            auto_reconnect=True,
         )
         self._client = cli
         self._ws_stop.clear()
-        try:
-            from lark_oapi.ws.client import loop as sdk_loop
-        except ImportError:
-            sdk_loop = None
         self._sdk_loop = sdk_loop
         self._bridge_ready.set()
-        if self._stop_requested.is_set():
-            return
-        cli.start()
+        try:
+            if self._stop_requested.is_set():
+                return
+            if durable:
+                inbox = FeishuInbox(
+                    self.config.run_ledger_path.with_name("feishu-inbox.sqlite3"), self.app_id,
+                )
+                self._inbox = inbox
+
+                def recover() -> None:
+                    for key in inbox.pending():
+                        self._schedule(self._consume(inbox, key, runner))
+
+                cli.on_reconnected = recover
+                recover()
+            cli.start()
+        finally:
+            # The SDK leaves receive/reconnect, ping and cache tasks on its
+            # module loop. They must not resume when the supervisor restarts.
+            if durable and sdk_loop is not None:
+                pending = asyncio.all_tasks(sdk_loop) - existing
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    sdk_loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
 
     def _run_live_event_handler(self, data: Any, runner: Any) -> None:
         if self._loop is None or self._loop.is_closed():
             raise RuntimeError("Feishu event loop is not running")
-        future = asyncio.run_coroutine_threadsafe(self._handle_live_event(data, runner), self._loop)
+        if self._inbox is not None:
+            # The SDK emits a success frame as soon as this callback returns.
+            # Propagate admission failure without leaking message content into SDK logs.
+            try:
+                key = self._inbox.accept(_live_payload(data))
+            except Exception:
+                raise RuntimeError("Feishu inbox commit failed") from None
+            if key is not None:
+                self._schedule(self._consume(self._inbox, key, runner))
+            return
+        self._schedule(self._handle_live_event(data, runner))
+
+    def _schedule(self, work) -> None:
+        assert self._loop is not None
+        future = asyncio.run_coroutine_threadsafe(work, self._loop)
         self._inflight.add(future)
         future.add_done_callback(self._inflight.discard)
+
+    async def _consume(self, inbox: FeishuInbox, key: int, runner: Any) -> None:
+        try:
+            while True:
+                try:
+                    raw = await asyncio.to_thread(inbox.claim, key)
+                    break
+                except sqlite3.OperationalError as exc:
+                    if exc.sqlite_errorcode not in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
+                        raise
+                    if self._stop_requested.is_set():
+                        return  # Still pending for startup recovery.
+                    await asyncio.sleep(0.2)
+            if raw is not None:
+                await self._handle_live_event(raw, runner)
+                await asyncio.to_thread(inbox.handled, key)
+        except Exception:
+            logging.getLogger(__name__).error("Feishu inbox dispatch interrupted")
 
     async def stop(self) -> None:
         self._ws_stop.set()
@@ -211,12 +276,7 @@ class FeishuAdapter:
             )
 
     async def _handle_live_event(self, data: Any, runner: Any) -> None:
-        raw = data.raw if hasattr(data, "raw") else data
-        if isinstance(raw, str):
-            raw = json.loads(raw)
-        elif not isinstance(raw, dict):
-            raw = _to_plain_data(raw)
-        event = await self.normalize_event(raw)
+        event = await self.normalize_event(_live_payload(data))
         if await self._handle_monitor_card(event, runner):
             return
         if await self._handle_copilot(event, runner):
@@ -578,6 +638,13 @@ def _post_nodes_text(nodes: list[Any]) -> str:
             else:
                 parts.append(str(node.get("text") or node.get("href") or ""))
     return "".join(parts).strip()
+
+
+def _live_payload(data: Any) -> dict:
+    raw = data.raw if hasattr(data, "raw") else data
+    if isinstance(raw, str):
+        return json.loads(raw)
+    return raw if isinstance(raw, dict) else _to_plain_data(raw)
 
 
 def _to_plain_data(value: Any) -> Any:
