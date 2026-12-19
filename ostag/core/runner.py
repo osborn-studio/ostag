@@ -294,6 +294,7 @@ class OSTagRunner:
     async def handle_event(
         self, event: NormalizedEvent, *,
         deliver: Callable[[ChatReply], Awaitable[None]] | None = None,
+        on_start: Callable[[], None] | None = None,
     ) -> str:
         direct = await self._direct_reply(event)
         if direct is not None:
@@ -307,6 +308,8 @@ class OSTagRunner:
         try:
             self.run_ledger.record_status(run.run_id, "running")
             self._active[run.run_id] = request
+            if on_start:
+                on_start()
             timeout = self.config.agent_timeout_seconds
             if self.config.github_vercel_release_enabled and parse_receipt_command(event.text):
                 timeout = max(timeout, self.config.vercel_deploy_timeout_seconds)

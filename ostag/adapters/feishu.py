@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import threading
 import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 from uuid import NAMESPACE_URL, uuid5
 
 from ostag.config import Settings
@@ -236,17 +238,20 @@ class FeishuAdapter:
         if key[1] and (key in self._handling or key in self._recent):
             return
         self._handling.add(key)
+        reactions = _ChatReactions(self, event)
         try:
             async def deliver(reply: ChatReply) -> None:
                 await self.reply(event, reply.text)
+                reactions.succeeded = reply.status == "succeeded"
 
-            await runner.handle_event(event, deliver=deliver)
+            await runner.handle_event(event, deliver=deliver, on_start=reactions.start)
         finally:
             self._handling.discard(key)
             if key[1]:
                 self._recent[key] = None
                 if len(self._recent) > 2048:
                     self._recent.pop(next(iter(self._recent)))
+            await reactions.finish()
 
     async def _handle_monitor_card(self, event: NormalizedEvent, runner: Any) -> bool:
         service = getattr(runner, "work_monitor", None)
@@ -589,9 +594,90 @@ def strip_mentions(text: str, bot_name: str) -> str:
     return stripped or "请根据当前上下文给出下一步建议。"
 
 
-def _urlopen_json(req: urllib.request.Request) -> dict[str, Any]:
+class _ChatReactions:
+    """Serialize temporary reactions independently of execution and reply delivery."""
+
+    def __init__(self, adapter: FeishuAdapter, event: NormalizedEvent):
+        self.adapter = adapter
+        self.event = event
+        self.finished = asyncio.Event()
+        self.succeeded = False
+        self.task: asyncio.Task[None] | None = None
+
+    def start(self) -> None:
+        config = self.adapter.config
+        if (not config.feishu_chat_reactions_enabled or config.dry_run
+                or self.event.chat_type != "group" or not self.event.message_id):
+            return
+        raw = self.event.raw or {}
+        message = raw.get("event", raw).get("message", {})
+        name = config.bot_name.strip().casefold()
+        mentions = message.get("mentions")
+        if name and isinstance(mentions, list) and any(
+            isinstance(m, dict) and str(m.get("name", "")).strip().casefold() == name
+            for m in mentions
+        ):
+            self.task = asyncio.create_task(self._run())
+
+    async def finish(self) -> None:
+        if self.task:
+            self.finished.set()
+            await asyncio.shield(self.task)
+
+    async def _run(self) -> None:
+        try:
+            async with asyncio.timeout(2):
+                token = await self.adapter._tenant_access_token()
+            # Even a late POST acknowledgement must be paired with its DELETE.
+            for emoji in ("Get", "OnIt"):
+                if self.finished.is_set():
+                    break
+                reaction_id = await self._change(token, emoji=emoji)
+                try:
+                    if emoji == "Get":
+                        try:
+                            await asyncio.wait_for(self.finished.wait(), 0.5)
+                        except TimeoutError:
+                            pass
+                    else:
+                        await self.finished.wait()
+                finally:
+                    # Only retry deletion of a known reaction owned by this request.
+                    try:
+                        await self._change(token, remove=reaction_id)
+                    except (OSError, TransportError):
+                        await asyncio.sleep(0.2)
+                        await self._change(token, remove=reaction_id)
+            if self.succeeded:
+                await self._change(token, emoji="DONE")
+        except Exception:
+            # Never log the response body or retry a possibly accepted POST.
+            logging.getLogger(__name__).warning("Feishu chat reaction unavailable")
+
+    async def _change(self, token: str, *, emoji: str = "", remove: str = "") -> str:
+        message_id = quote(self.event.message_id, safe="")
+        url = f"{self.adapter.api_base_url}/open-apis/im/v1/messages/{message_id}/reactions"
+        req = urllib.request.Request(
+            url + ("/" + quote(remove, safe="") if remove else ""),
+            method="DELETE" if remove else "POST",
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            data=None if remove else json.dumps({"reaction_type": {"emoji_type": emoji}}).encode(),
+        )
+        async with asyncio.timeout(3):
+            response = await asyncio.to_thread(_urlopen_json, req, timeout=2)
+        if type(response.get("code")) is not int or response["code"] != 0:
+            raise TransportError("Feishu reaction rejected")
+        if remove:
+            return ""
+        reaction_id = (response.get("data") or {}).get("reaction_id")
+        if not isinstance(reaction_id, str) or not reaction_id:
+            raise TransportError("Feishu reaction ID missing")
+        return reaction_id
+
+
+def _urlopen_json(req: urllib.request.Request, *, timeout: float = 20) -> dict[str, Any]:
     try:
-        with urllib.request.urlopen(req, timeout=20) as response:  # noqa: S310
+        with urllib.request.urlopen(req, timeout=timeout) as response:  # noqa: S310
             return json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         retry_after = exc.headers.get("Retry-After") if exc.headers else None
