@@ -171,6 +171,8 @@ class Settings:
     feishu_chat_stop_enabled: bool = False
     feishu_chat_reactions_enabled: bool = False
     feishu_chat_stream_enabled: bool = False
+    feishu_chat_history_enabled: bool = False
+    feishu_chat_history_group_ids: tuple[str, ...] = ()
     feishu_api_base_url: str = "https://open.feishu.cn"
     feishu_callback_url: str = ""
     lark_app_id: str = ""
@@ -601,6 +603,8 @@ def load_settings(config_path: str | None = None, **overrides: object) -> Settin
         feishu_chat_stop_enabled=_bool("FEISHU_CHAT_STOP_ENABLED", False),
         feishu_chat_reactions_enabled=_bool("FEISHU_CHAT_REACTIONS_ENABLED", False),
         feishu_chat_stream_enabled=_bool("FEISHU_CHAT_STREAM_ENABLED", False),
+        feishu_chat_history_enabled=_bool("FEISHU_CHAT_HISTORY_ENABLED", False),
+        feishu_chat_history_group_ids=_csv("FEISHU_CHAT_HISTORY_GROUP_IDS"),
         feishu_api_base_url=os.getenv("FEISHU_API_BASE_URL", "https://open.feishu.cn"),
         feishu_callback_url=os.getenv("FEISHU_CALLBACK_URL", ""),
         lark_app_id=os.getenv("LARK_APP_ID", ""),

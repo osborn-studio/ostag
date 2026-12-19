@@ -24,7 +24,7 @@ from ostag.connectors.apply import build_apply_executors
 from ostag.core.approvals import ApprovalService
 from ostag.core.budget import BudgetService, utc_today
 from ostag.core.followups import FollowUpService
-from ostag.core.prompt import PromptContext, build_chat_prompt
+from ostag.core.prompt import ChatHistory, PromptContext, build_chat_prompt
 from ostag.core.receipts import parse_receipt_command, render_receipt_text
 from ostag.core.run_ledger import RunLedger
 from ostag.core.ledger_factory import configured_ledger
@@ -42,6 +42,7 @@ class _Request:
     event: NormalizedEvent
     strict: bool
     stream: ReplyStream | None = None
+    read_history: Callable[[NormalizedEvent], Awaitable[ChatHistory]] | None = None
     task: asyncio.Task[ChatReply] | None = None
     stop: asyncio.Event = field(default_factory=asyncio.Event)
     write_started: bool = False
@@ -303,6 +304,7 @@ class OSTagRunner:
         deliver: Callable[[ChatReply], Awaitable[None]] | None = None,
         on_start: Callable[[], None] | None = None,
         stream: ReplyStream | None = None,
+        read_history: Callable[[NormalizedEvent], Awaitable[ChatHistory]] | None = None,
     ) -> str:
         direct = await self._direct_reply(event)
         if direct is not None:
@@ -313,7 +315,7 @@ class OSTagRunner:
         run = self.run_ledger.open_run(event, executor_id=self.config.backend)
         self.last_run_id = run.run_id
         strict = event.platform == "feishu" and self.config.feishu_chat_stop_enabled
-        request = _Request(event, strict, stream)
+        request = _Request(event, strict, stream, read_history)
         try:
             self.run_ledger.record_status(run.run_id, "running")
             self._active[run.run_id] = request
@@ -589,14 +591,24 @@ class OSTagRunner:
                     return ChatReply(reply, "blocked", str(exc))
                 return ChatReply(reply, "failed", exc.code)
 
-        prompt = build_chat_prompt(
-            PromptContext(event=event, user_text=text, mfs_context=context_text)
-        )
-        request.write_started = (
+        # Never fetch other members' text for an executor that can act on it.
+        writable_backend = (
             self.config.backend == "kimi_cli"
             or (self.config.backend == "claude_cli" and self.config.claude_unsafe_mode)
             or (self.config.backend == "codex_cli" and self.config.codex_unsafe_mode)
         )
+        history = None
+        if (event.platform == "feishu" and self.config.feishu_chat_history_enabled
+                and event.chat_type == "group"
+                and event.chat_id in self.config.feishu_chat_history_group_ids):
+            history = ChatHistory()
+            if not writable_backend and request.read_history:
+                history = await request.read_history(event)
+        prompt = build_chat_prompt(PromptContext(
+            event=event, user_text=text, mfs_context=context_text,
+            history=history.text if history else "",
+        ))
+        request.write_started = writable_backend
         try:
             stream = request.stream
             if stream and hasattr(self.backend, "run_stream"):
@@ -609,6 +621,8 @@ class OSTagRunner:
                 reply = await self.backend.run(prompt)
             if (stream or request.strict) and not reply.strip():
                 raise BackendError("Empty backend response")
+            if history:
+                reply = f"{reply}\n\n{history.notice}"
             status = "ok"
             error = None
         except BackendError as exc:
