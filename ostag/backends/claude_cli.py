@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import asyncio
 
-from ostag.backends.base import BackendError
+from ostag.backends.base import BackendError, ReplyStream
+from ostag.backends.cli_stream import stream_cli
 from ostag.backends.process import owned_cli
 from ostag.config import Settings
 from ostag.core.safety import scrub_environment
@@ -14,6 +15,11 @@ class ClaudeCLIBackend:
 
     async def run(self, prompt: str) -> str:
         return await self.run_raw(prompt) or "Claude CLI finished without output."
+
+    async def run_stream(self, prompt: str, stream: ReplyStream) -> str:
+        cmd = build_claude_command(self.config)
+        cmd.extend(["--verbose", "--output-format", "stream-json", "--include-partial-messages"])
+        return await stream_cli(cmd, self.config, stream, stdin=prompt.encode())
 
     async def run_raw(self, prompt: str) -> str:
         cmd = build_claude_command(self.config)

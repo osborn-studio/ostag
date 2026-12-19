@@ -6,7 +6,7 @@ from copy import copy
 from dataclasses import dataclass, field
 from typing import Any
 
-from ostag.backends.base import Backend, BackendError
+from ostag.backends.base import Backend, BackendError, ReplyStream
 from ostag.backends.factory import create_backend
 from ostag.briefs.service import BriefService, is_brief_command
 from ostag.config import Settings
@@ -41,6 +41,7 @@ from ostag.work_monitor.transport import TransportError
 class _Request:
     event: NormalizedEvent
     strict: bool
+    stream: ReplyStream | None = None
     task: asyncio.Task[ChatReply] | None = None
     stop: asyncio.Event = field(default_factory=asyncio.Event)
     write_started: bool = False
@@ -301,6 +302,7 @@ class OSTagRunner:
         self, event: NormalizedEvent, *,
         deliver: Callable[[ChatReply], Awaitable[None]] | None = None,
         on_start: Callable[[], None] | None = None,
+        stream: ReplyStream | None = None,
     ) -> str:
         direct = await self._direct_reply(event)
         if direct is not None:
@@ -310,7 +312,8 @@ class OSTagRunner:
 
         run = self.run_ledger.open_run(event, executor_id=self.config.backend)
         self.last_run_id = run.run_id
-        request = _Request(event, event.platform == "feishu" and self.config.feishu_chat_stop_enabled)
+        strict = event.platform == "feishu" and self.config.feishu_chat_stop_enabled
+        request = _Request(event, strict, stream)
         try:
             self.run_ledger.record_status(run.run_id, "running")
             self._active[run.run_id] = request
@@ -594,11 +597,16 @@ class OSTagRunner:
             or (self.config.backend == "codex_cli" and self.config.codex_unsafe_mode)
         )
         try:
-            execute = self.backend.run
-            if request.strict:
-                execute = getattr(self.backend, "run_raw", execute)
-            reply = await execute(prompt)
-            if request.strict and not reply.strip():
+            stream = request.stream
+            if stream and hasattr(self.backend, "run_stream"):
+                reply = await self.backend.run_stream(prompt, stream)
+            elif request.strict or stream:
+                reply = await getattr(self.backend, "run_raw", self.backend.run)(prompt)
+                if stream and reply.strip():
+                    await stream.text(reply)
+            else:
+                reply = await self.backend.run(prompt)
+            if (stream or request.strict) and not reply.strip():
                 raise BackendError("Empty backend response")
             status = "ok"
             error = None
