@@ -2,13 +2,16 @@ import asyncio
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 from contextlib import closing
 from pathlib import Path
 
 import pytest
 
+from ostag.adapters.feishu import FeishuAdapter
 from ostag.adapters.feishu_inbox import FeishuInbox
+from ostag.config import Settings
 
 
 def event(key):
@@ -48,7 +51,43 @@ def test_refuse_shared_inbox(tmp_path):
         FeishuInbox(path, "app")
 
 
-async def exchange(ws, key):
+def test_unknown_cli_is_read_only_and_app_scoped(tmp_path):
+    path = tmp_path / "feishu-inbox.sqlite3"
+    command = [sys.executable, "-m", "ostag.main", "feishu-inbox", "unknown", "--json"]
+    env = {**os.environ, "FEISHU_APP_ID": "app", "OSTAG_RUN_LEDGER_PATH": str(tmp_path / "ledger")}
+    assert json.loads(subprocess.check_output(command, env=env)) == {"unknown": []}
+    assert not path.exists()
+    inbox = FeishuInbox(path, "app")
+    inbox.accept(event(1))
+    inbox.claim(inbox.accept(event(2)))
+    done = inbox.accept(event(3))
+    inbox.claim(done)
+    inbox.handled(done)
+    other = FeishuInbox(path, "different")
+    raw = event(4)
+    raw["header"]["app_id"] = "different"
+    other.claim(other.accept(raw))
+    before = path.read_bytes()
+    records = json.loads(subprocess.check_output(command, env=env))["unknown"]
+    assert len(records) == 1
+    assert records[0]["event_id"] == "evt-2" and records[0]["message_id"] == "msg-2"
+    assert set(records[0]) == {"id", "tenant", "event_id", "message_id", "received"}
+    assert path.read_bytes() == before
+
+
+async def test_rejected_event_logged_without_payload(tmp_path, caplog):
+    adapter = FeishuAdapter(Settings())
+    adapter._loop = asyncio.get_running_loop()
+    adapter._inbox = FeishuInbox(tmp_path / "inbox.sqlite3", "app")
+    raw = event(1)
+    del raw["event"]["message"]["message_id"]
+    adapter._run_live_event_handler(raw, None)
+    assert "invalid Feishu event" in caplog.text
+    assert "never-persist" not in caplog.text and "hello" not in caplog.text
+    assert adapter._inbox.pending() == []
+
+
+async def exchange(ws, key, raw=None):
     from lark_oapi.ws.pb.pbbp2_pb2 import Frame
 
     frame = Frame(service=1, method=1, SeqID=key, LogID=key)
@@ -56,7 +95,7 @@ async def exchange(ws, key):
                         "seq": "0", "type": "event"}.items():
         header = frame.headers.add()
         header.key, header.value = name, value
-    frame.payload = json.dumps(event(key)).encode()
+    frame.payload = json.dumps(raw if raw is not None else event(key)).encode()
     await ws.send(frame.SerializeToString())
     while True:
         frame.ParseFromString(await asyncio.wait_for(ws.recv(), 5))
@@ -137,16 +176,30 @@ async def test_real_sdk_ack_after_commit_reconnect_and_restart(tmp_path):
         port = ws_server.sockets[0].getsockname()[1]
         async with await asyncio.start_server(respond, "127.0.0.1", 0) as server:
             url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+            startup_lock = sqlite3.connect(path)
+            startup_lock.execute("BEGIN EXCLUSIVE")
             child = await asyncio.create_subprocess_exec(
                 sys.executable, "-c", CLIENT, str(tmp_path), url,
                 env={**os.environ, "NO_PROXY": "127.0.0.1"},
             )
             try:
                 ws = await asyncio.wait_for(sockets.get(), 15)
+                # Keep the write lock longer than the inbox busy timeout.
+                await asyncio.sleep(0.5)
+                startup_lock.rollback()
                 async with asyncio.timeout(5):
                     while replies != [("msg-1", "answer")]:
                         await asyncio.sleep(.02)
                 with closing(sqlite3.connect(path)) as db:
+                    wrong = event(5)
+                    wrong["header"]["app_id"] = "wrong"
+                    missing = event(6)
+                    del missing["header"]["tenant_key"]
+                    assert await exchange(ws, 5, wrong) == 200
+                    assert await exchange(ws, 6, missing) == 200
+                    assert not db.execute(
+                        "SELECT id FROM inbox WHERE event_id IN ('evt-5','evt-6')"
+                    ).fetchall()
                     db.execute("BEGIN IMMEDIATE")
                     assert await exchange(ws, 3) == 500
                     assert not db.execute("SELECT id FROM inbox WHERE event_id='evt-3'").fetchall()
@@ -164,6 +217,7 @@ async def test_real_sdk_ack_after_commit_reconnect_and_restart(tmp_path):
                 assert await asyncio.wait_for(child.wait(), 8) == 0
                 assert sorted(replies) == [(f"msg-{n}", "answer") for n in (1, 3, 4)]
             finally:
+                startup_lock.close()
                 if child.returncode is None:
                     child.kill()
                     await child.wait()

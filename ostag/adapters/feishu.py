@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from ostag.adapters.feishu_inbox import FeishuInbox
+from ostag.adapters.feishu_inbox import FeishuInbox, InvalidFeishuEvent
 from ostag.config import Settings
 from ostag.core.event import ChatReply, NormalizedEvent
 from ostag.work_monitor.transport import TransportError
@@ -191,8 +191,7 @@ class FeishuAdapter:
                 self._inbox = inbox
 
                 def recover() -> None:
-                    for key in inbox.pending():
-                        self._schedule(self._consume(inbox, key, runner))
+                    self._schedule(self._recover(inbox, runner))
 
                 cli.on_reconnected = recover
                 recover()
@@ -215,6 +214,12 @@ class FeishuAdapter:
             # Propagate admission failure without leaking message content into SDK logs.
             try:
                 key = self._inbox.accept(_live_payload(data))
+            except InvalidFeishuEvent as exc:
+                logging.getLogger(__name__).warning("Ignoring invalid Feishu event (%s)", exc)
+                return
+            except json.JSONDecodeError:
+                logging.getLogger(__name__).warning("Ignoring invalid Feishu event (JSON)")
+                return
             except Exception:
                 raise RuntimeError("Feishu inbox commit failed") from None
             if key is not None:
@@ -228,18 +233,28 @@ class FeishuAdapter:
         self._inflight.add(future)
         future.add_done_callback(self._inflight.discard)
 
+    async def _read_inbox(self, operation, *args):
+        # Only recovery and claim may wait. Admission failures must reach the SDK.
+        while not self._stop_requested.is_set():
+            try:
+                return await asyncio.to_thread(operation, *args)
+            except sqlite3.OperationalError as exc:
+                if exc.sqlite_errorcode not in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
+                    raise
+                await asyncio.sleep(0.2)
+        return None
+
+    async def _recover(self, inbox: FeishuInbox, runner: Any) -> None:
+        try:
+            keys = await self._read_inbox(inbox.pending)
+            for key in keys or ():
+                self._schedule(self._consume(inbox, key, runner))
+        except sqlite3.Error:
+            logging.getLogger(__name__).error("Feishu inbox recovery failed")
+
     async def _consume(self, inbox: FeishuInbox, key: int, runner: Any) -> None:
         try:
-            while True:
-                try:
-                    raw = await asyncio.to_thread(inbox.claim, key)
-                    break
-                except sqlite3.OperationalError as exc:
-                    if exc.sqlite_errorcode not in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
-                        raise
-                    if self._stop_requested.is_set():
-                        return  # Still pending for startup recovery.
-                    await asyncio.sleep(0.2)
+            raw = await self._read_inbox(inbox.claim, key)
             if raw is not None:
                 await self._handle_live_event(raw, runner)
                 await asyncio.to_thread(inbox.handled, key)
