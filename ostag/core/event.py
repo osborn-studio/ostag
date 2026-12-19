@@ -12,7 +12,7 @@ ChatType = Literal["private", "group"]
 @dataclass(frozen=True)
 class ChatReply:
     text: str
-    status: Literal["succeeded", "failed", "cancelled", "unknown"] = "succeeded"
+    status: Literal["succeeded", "failed", "cancelled", "unknown", "blocked"] = "succeeded"
     detail: str = ""
 
     @classmethod

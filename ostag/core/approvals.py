@@ -421,7 +421,11 @@ class ApprovalService:
                 f"OS Tag 无法执行 {command.verb}：{exc}。{exc.recovery_hint}", "failed", exc.code
             )
         if "pending_effect" in result:
-            return ChatReply.unknown("pending_effect")
+            receipt = ActionReceipt.from_dict(result["action"])
+            return ChatReply(
+                f"操作结果待核验，尚未确认执行完成。请勿重复执行 {receipt.action_id}。",
+                "unknown", "pending_effect",
+            )
         return ChatReply(self._render_result(command, result))
 
     @staticmethod

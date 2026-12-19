@@ -10,6 +10,12 @@ class OpenAIAPIBackend:
 
     async def run(self, prompt: str) -> str:
         try:
+            return await self.run_raw(prompt) or "OpenAI backend finished without output."
+        except BackendError:
+            return "OpenAI SDK is not installed. Run `uv sync --extra openai` or choose another backend."
+
+    async def run_raw(self, prompt: str) -> str:
+        try:
             from openai import AsyncOpenAI
         except ImportError as exc:
             raise BackendError("OpenAI SDK is not installed.") from exc

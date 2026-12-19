@@ -8,7 +8,6 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
-from uuid import NAMESPACE_URL, uuid5
 
 from ostag.config import Settings
 from ostag.core.event import ChatReply, NormalizedEvent
@@ -222,7 +221,8 @@ class FeishuAdapter:
             return
         from ostag.core.runner import OSTagRunner
 
-        if event.platform == "feishu" and isinstance(runner, OSTagRunner):
+        if (event.platform == "feishu" and isinstance(runner, OSTagRunner)
+                and self.config.feishu_chat_stop_enabled):
             await self._handle_chat(event, runner)
             return
         reply = await runner.handle_event(event)
@@ -389,7 +389,6 @@ class FeishuAdapter:
             {
                 "msg_type": "text",
                 "content": json.dumps({"text": text}, ensure_ascii=False),
-                "uuid": str(uuid5(NAMESPACE_URL, f"{self.app_id}/reply/{event.message_id}")),
             }
         ).encode()
         url = f"{self.api_base_url}/open-apis/im/v1/messages/{event.message_id}/reply"
@@ -403,7 +402,7 @@ class FeishuAdapter:
             },
         )
         response = await asyncio.to_thread(_urlopen_json, req)
-        code = response.get("code")
+        code = response.get("code", None if self.config.feishu_chat_stop_enabled else 0)
         if type(code) is not int:
             raise TransportError("Feishu reply acknowledgement missing")
         if code != 0:
@@ -412,7 +411,7 @@ class FeishuAdapter:
                 status_code=400,
                 transient=code in {99991663, 99991664},
             )
-        if not (response.get("data") or {}).get("message_id"):
+        if self.config.feishu_chat_stop_enabled and not (response.get("data") or {}).get("message_id"):
             raise TransportError("Feishu reply message ID missing")
 
     async def send_message(
