@@ -65,7 +65,8 @@ async def chat(tmp_path, code, *, mode="", enabled=True):
         port = server.sockets[0].getsockname()[1]
         runner = cli_runner(
             tmp_path, code, dry_run=False, feishu_app_id="app", feishu_app_secret="test",
-            feishu_api_base_url=f"http://127.0.0.1:{port}", feishu_chat_stop_enabled=True,
+            feishu_api_base_url=f"http://127.0.0.1:{port}",
+            feishu_chat_stop_enabled=mode in {"retry", "direct"},
             feishu_chat_reactions_enabled=enabled,
         )
         yield FeishuAdapter(runner.config), runner, raw, calls
@@ -124,7 +125,7 @@ async def test_stop_clears_working_reaction(tmp_path):
 
 @pytest.mark.parametrize("skip", ["disabled", "other", "private", "direct"])
 async def test_no_reactions_for_other_messages(tmp_path, skip):
-    async with chat(tmp_path, "print('answer')", enabled=skip != "disabled") as ctx:
+    async with chat(tmp_path, "print('answer')", mode=skip, enabled=skip != "disabled") as ctx:
         adapter, runner, raw, calls = ctx
         message = raw["event"]["message"]
         if skip == "other":

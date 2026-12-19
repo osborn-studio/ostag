@@ -13,6 +13,7 @@ import pytest
 
 from ostag.backends import claude_cli, codex_cli
 from ostag.backends.executor_runtime import ExecutorManifest, ExecutorProfile, ExecutorRuntime
+from ostag.backends.process import owned_cli
 from ostag.config import load_settings
 
 
@@ -80,7 +81,40 @@ async def test_empty_output_is_preserved_for_the_caller(
     kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     backend = _backend(kind, tmp_path, monkeypatch, "pass")
-    assert await backend.run("hello") == ""
+    assert await backend.run_raw("hello") == ""
+    assert (await backend.run("hello")).endswith("finished without output.")
+
+
+async def test_cancel_during_timeout_cleanup_wins(tmp_path: Path) -> None:
+    ready, term = tmp_path / "ready", tmp_path / "term"
+    script = f"""
+import signal, time
+from pathlib import Path
+signal.signal(signal.SIGTERM, lambda *_: Path({str(term)!r}).touch())
+Path({str(ready)!r}).touch()
+time.sleep(15)
+"""
+
+    async def expire():
+        async with owned_cli(sys.executable, "-c", script) as child:
+            children.append(child)
+            while not ready.exists():
+                await asyncio.sleep(.01)
+            raise TimeoutError
+
+    children = []
+    task = asyncio.create_task(expire())
+    try:
+        async with asyncio.timeout(5):
+            while not term.exists():
+                await asyncio.sleep(.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 3)
+        assert children[0].returncode == -signal.SIGKILL
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.mark.parametrize("kind", ["claude", "codex", "runtime"])

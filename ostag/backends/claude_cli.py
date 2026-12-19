@@ -13,6 +13,9 @@ class ClaudeCLIBackend:
         self.config = config
 
     async def run(self, prompt: str) -> str:
+        return await self.run_raw(prompt) or "Claude CLI finished without output."
+
+    async def run_raw(self, prompt: str) -> str:
         cmd = build_claude_command(self.config)
         try:
             async with owned_cli(

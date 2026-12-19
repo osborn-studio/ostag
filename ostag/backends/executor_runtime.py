@@ -227,6 +227,10 @@ class ExecutorRuntime:
         self.max_output_bytes = max_output_bytes
 
     async def run(self, prompt: str, *, resume_session_id: str | None = None) -> str:
+        output = await self.run_raw(prompt, resume_session_id=resume_session_id)
+        return output or "Executor finished without output."
+
+    async def run_raw(self, prompt: str, *, resume_session_id: str | None = None) -> str:
         manifest = self.profile.manifest
         if not manifest.enabled:
             raise BackendError(f"Executor {manifest.executor_id} is disabled.")

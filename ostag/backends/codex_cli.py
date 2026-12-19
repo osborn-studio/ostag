@@ -13,6 +13,9 @@ class CodexCLIBackend:
         self.config = config
 
     async def run(self, prompt: str) -> str:
+        return await self.run_raw(prompt) or "Codex CLI finished without output."
+
+    async def run_raw(self, prompt: str) -> str:
         cmd = build_codex_command(self.config, prompt)
         try:
             async with owned_cli(

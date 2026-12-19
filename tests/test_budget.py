@@ -116,9 +116,8 @@ async def test_runner_blocks_when_budget_exhausted(tmp_path: Path) -> None:
 
     ledger = RunLedger(config.run_ledger_path)
     runs = ledger.list_runs()
-    blocked = [run for run in runs if run.get("last_detail") == "budget_exceeded"]
+    blocked = [run for run in runs if run.get("status") == "blocked"]
     assert len(blocked) == 1
-    assert blocked[0]["status"] == "failed"
     from ostag.core.budget import utc_today
 
     # blocked run incurred no charge: only the first run's 10 credits recorded

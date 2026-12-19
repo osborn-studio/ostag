@@ -10,7 +10,6 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
-from uuid import NAMESPACE_URL, uuid5
 
 from ostag.config import Settings
 from ostag.core.event import ChatReply, NormalizedEvent
@@ -224,12 +223,18 @@ class FeishuAdapter:
             return
         from ostag.core.runner import OSTagRunner
 
-        if event.platform == "feishu" and isinstance(runner, OSTagRunner):
+        if self._chat_delivery and isinstance(runner, OSTagRunner):
             await self._handle_chat(event, runner)
             return
         reply = await runner.handle_event(event)
         if reply:
             await self.reply(event, reply)
+
+    @property
+    def _chat_delivery(self) -> bool:
+        return self.platform == "feishu" and (
+            self.config.feishu_chat_stop_enabled or self.config.feishu_chat_reactions_enabled
+        )
 
     async def _handle_chat(self, event: NormalizedEvent, runner: Any) -> None:
         # Suppress in-flight and recent redeliveries on this adapter's loop.
@@ -394,7 +399,6 @@ class FeishuAdapter:
             {
                 "msg_type": "text",
                 "content": json.dumps({"text": text}, ensure_ascii=False),
-                "uuid": str(uuid5(NAMESPACE_URL, f"{self.app_id}/reply/{event.message_id}")),
             }
         ).encode()
         url = f"{self.api_base_url}/open-apis/im/v1/messages/{event.message_id}/reply"
@@ -408,7 +412,7 @@ class FeishuAdapter:
             },
         )
         response = await asyncio.to_thread(_urlopen_json, req)
-        code = response.get("code")
+        code = response.get("code", None if self._chat_delivery else 0)
         if type(code) is not int:
             raise TransportError("Feishu reply acknowledgement missing")
         if code != 0:
@@ -417,7 +421,7 @@ class FeishuAdapter:
                 status_code=400,
                 transient=code in {99991663, 99991664},
             )
-        if not (response.get("data") or {}).get("message_id"):
+        if self._chat_delivery and not (response.get("data") or {}).get("message_id"):
             raise TransportError("Feishu reply message ID missing")
 
     async def send_message(

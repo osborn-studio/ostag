@@ -40,11 +40,12 @@ from ostag.work_monitor.transport import TransportError
 @dataclass
 class _Request:
     event: NormalizedEvent
+    strict: bool
     task: asyncio.Task[ChatReply] | None = None
     stop: asyncio.Event = field(default_factory=asyncio.Event)
     write_started: bool = False
 
-    async def execute(self, work: Coroutine[Any, Any, ChatReply], timeout: int) -> ChatReply:
+    async def execute(self, work: Coroutine[Any, Any, ChatReply], timeout: int | None) -> ChatReply:
         self.task = asyncio.create_task(work)
         stop = asyncio.create_task(self.stop.wait())
         try:
@@ -223,6 +224,9 @@ class OSTagRunner:
 
     def _stop(self, event: NormalizedEvent) -> str:
         matches = []
+        quoted = []
+        raw = event.raw or {}
+        topic = raw.get("event", raw).get("message", {}).get("thread_id")
         for request in self._active.values():
             original = request.event
             if (
@@ -233,12 +237,14 @@ class OSTagRunner:
                 or request.task is None or request.task.done()
             ):
                 continue
-            if event.quote_message_id:
-                if event.quote_message_id != original.message_id:
-                    continue
-            elif event.thread_id != original.thread_id:
-                continue
-            matches.append(request)
+            if event.quote_message_id and event.quote_message_id == original.message_id:
+                quoted.append(request)
+            elif event.thread_id == original.thread_id and (
+                not event.quote_message_id or (topic and topic == event.thread_id)
+            ):
+                # Topic replies have a parent even without an explicit quote.
+                matches.append(request)
+        matches = quoted or matches
         if not matches:
             return "当前会话没有可停止的请求。"
         if len(matches) > 1:
@@ -286,7 +292,7 @@ class OSTagRunner:
 
         if (
             event.platform == "feishu" and self.config.feishu_chat_stop_enabled
-            and event.text.strip().lower() in {"停止", "/stop", "stop"}
+            and event.text.strip() in {"停止", "/stop"}
         ):
             return self._stop(event)
         return None
@@ -304,15 +310,17 @@ class OSTagRunner:
 
         run = self.run_ledger.open_run(event, executor_id=self.config.backend)
         self.last_run_id = run.run_id
-        request = _Request(event)
+        request = _Request(event, event.platform == "feishu" and self.config.feishu_chat_stop_enabled)
         try:
             self.run_ledger.record_status(run.run_id, "running")
             self._active[run.run_id] = request
             if on_start:
                 on_start()
-            timeout = self.config.agent_timeout_seconds
-            if self.config.github_vercel_release_enabled and parse_receipt_command(event.text):
-                timeout = max(timeout, self.config.vercel_deploy_timeout_seconds)
+            # Receipt execution owns its deadline. Cutting off apply here can
+            # strand an acknowledged operation in the applying state.
+            timeout = None
+            if request.strict and not parse_receipt_command(event.text):
+                timeout = self.config.agent_timeout_seconds
             reply = await request.execute(self._execute(run, request), timeout)
         except asyncio.CancelledError:
             reply = request.interrupted("cancelled")
@@ -527,13 +535,17 @@ class OSTagRunner:
         workflow.write_started = False
         try:
             workflow_reply = await workflow.handle(event)
+        except Exception as exc:
+            if request.strict:
+                raise
+            workflow_reply = f"自动入表未完成：{type(exc).__name__}: {exc}"
         finally:
             request.write_started = workflow.write_started
         if workflow_reply is not None:
             workflow_ok = not workflow_reply.startswith(
                 ("自动入表未完成", "需求运营未完成", "需求周报未完成")
             )
-            if not workflow_ok and request.write_started:
+            if request.strict and not workflow_ok and request.write_started:
                 return ChatReply.unknown("workflow_write_unconfirmed")
             write_audit_log(
                 self.config.audit_log,
@@ -569,18 +581,24 @@ class OSTagRunner:
                     env=self.config.env,
                     error=exc.code,
                 )
+                if not request.strict:
+                    return ChatReply(reply, "blocked", str(exc))
                 return ChatReply(reply, "failed", exc.code)
 
         prompt = build_chat_prompt(
             PromptContext(event=event, user_text=text, mfs_context=context_text)
         )
         request.write_started = (
-            (self.config.backend == "claude_cli" and self.config.claude_unsafe_mode)
+            self.config.backend == "kimi_cli"
+            or (self.config.backend == "claude_cli" and self.config.claude_unsafe_mode)
             or (self.config.backend == "codex_cli" and self.config.codex_unsafe_mode)
         )
         try:
-            reply = await self.backend.run(prompt)
-            if not reply.strip():
+            execute = self.backend.run
+            if request.strict:
+                execute = getattr(self.backend, "run_raw", execute)
+            reply = await execute(prompt)
+            if request.strict and not reply.strip():
                 raise BackendError("Empty backend response")
             status = "ok"
             error = None

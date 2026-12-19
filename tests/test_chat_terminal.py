@@ -104,6 +104,57 @@ time.sleep(10)
         await asyncio.gather(request, return_exceptions=True)
 
 
+@pytest.mark.parametrize("kimi", [False, True])
+async def test_topic_parent_is_not_always_an_explicit_quote(tmp_path, kimi):
+    started = tmp_path / "started"
+    runner = cli_runner(
+        tmp_path, f"import time; open({str(started)!r}, 'w').close(); time.sleep(15)",
+        feishu_chat_stop_enabled=True,
+    )
+    if kimi:
+        runner = OSTagRunner(replace(
+            runner.config, backend="kimi_cli", kimi_bin=runner.config.claude_bin,
+            executor_runtime_enabled=True, kimi_executor_enabled=True,
+        ))
+    adapter = FeishuAdapter(runner.config)
+    raw = json.loads(Path("examples/feishu_event.json").read_text())
+    message = raw["event"]["message"]
+    message.update(thread_id="omt_topic", parent_id=message["root_id"])
+    original = await adapter.normalize_event(raw)
+    task = asyncio.create_task(runner.handle_event(original))
+    try:
+        await wait_for_file(started)
+        message.update(message_id="om_stop", content='{"text":"@_user_1 停止"}')
+        stop = await adapter.normalize_event(raw)
+        assert stop.quote_message_id != original.message_id
+        assert await runner.handle_event(stop) == ""
+        assert ("结果不明" if kimi else "已停止") in await asyncio.wait_for(task, 3)
+        assert terminal(runner, runner.last_run_id) == ("unknown" if kimi else "cancelled")
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.parametrize(("platform", "enabled"), [("slack", True), ("feishu", False)])
+async def test_legacy_workflow_can_exceed_backend_deadline(tmp_path, platform, enabled):
+    class Workflow:
+        async def handle(self, event):
+            await asyncio.sleep(1.1)
+            return "stored"
+
+    runner = cli_runner(tmp_path, "pass", agent_timeout_seconds=1, feishu_chat_stop_enabled=enabled)
+    runner.auto_base = Workflow()
+    assert await runner.handle_event(event(platform=platform)) == "stored"
+    assert terminal(runner, runner.last_run_id) == "succeeded"
+
+
+async def test_plain_stop_and_legacy_empty_output(tmp_path):
+    runner = cli_runner(tmp_path, "pass", feishu_chat_stop_enabled=False)
+    assert "finished without output" in await runner.handle_event(event())
+    runner = cli_runner(tmp_path, "print('ordinary')", feishu_chat_stop_enabled=True)
+    assert await runner.handle_event(event("stop")) == "ordinary"
+
+
 async def test_stop_requires_quote_when_ambiguous_and_shutdown_propagates(tmp_path):
     runner = cli_runner(tmp_path, "import time; time.sleep(10)", feishu_chat_stop_enabled=True)
     requests = []
@@ -137,7 +188,7 @@ async def test_stop_requires_quote_when_ambiguous_and_shutdown_propagates(tmp_pa
     ],
 )
 async def test_cli_has_one_terminal_status(tmp_path, code, expected):
-    runner = cli_runner(tmp_path, code, agent_timeout_seconds=1)
+    runner = cli_runner(tmp_path, code, agent_timeout_seconds=1, feishu_chat_stop_enabled=True)
     reply = await asyncio.wait_for(runner.handle_event(event()), 4)
     assert reply.strip()
     assert terminal(runner, runner.last_run_id) == expected
@@ -177,7 +228,11 @@ async def test_unverified_write_is_never_success_or_safe_stop(tmp_path, stop):
     run_id = runner.last_run_id
     if stop:
         assert await runner.handle_event(replace(original, text="/stop", message_id="stop")) == ""
-    assert "结果不明" in await asyncio.wait_for(request, 3)
+    reply = await asyncio.wait_for(request, 3)
+    if stop:
+        assert "结果不明" in reply
+    else:
+        assert "待核验" in reply and receipt.action_id in reply
     assert writes.read_text().startswith("attempt_")
     assert terminal(runner, run_id) == "unknown"
     assert journal.ledger.get_receipt(receipt.action_id).state == "applying"
@@ -230,6 +285,7 @@ async def test_live_feishu_reply_once_even_if_ack_is_lost(tmp_path, ack, expecte
             tmp_path,
             "print('answer')",
             dry_run=False,
+            feishu_chat_stop_enabled=True,
             feishu_api_base_url=f"http://127.0.0.1:{port}",
             feishu_app_id="app",
             feishu_app_secret="test",

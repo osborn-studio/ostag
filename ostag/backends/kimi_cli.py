@@ -14,10 +14,13 @@ class KimiCLIBackend:
         self.config = config
 
     async def run(self, prompt: str) -> str:
+        return await self.run_raw(prompt) or "Executor finished without output."
+
+    async def run_raw(self, prompt: str) -> str:
         profile = executor_profiles(self.config)["kimi_cli"]
         return await ExecutorRuntime(
             profile, max_output_bytes=self.config.executor_max_output_bytes
-        ).run(prompt)
+        ).run_raw(prompt)
 
 
 def build_kimi_command(

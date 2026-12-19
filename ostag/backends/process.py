@@ -11,7 +11,7 @@ from typing import Any
 async def _terminate(proc: asyncio.subprocess.Process) -> None:
     # A leader may already have exited, leaving descendants holding pipes or
     # continuing work with their streams closed. Check the group, not the leader.
-    with suppress(ProcessLookupError):
+    with suppress(ProcessLookupError, PermissionError):
         os.killpg(proc.pid, signal.SIGTERM)
         deadline = asyncio.get_running_loop().time() + 0.5
         while asyncio.get_running_loop().time() < deadline:
@@ -43,10 +43,13 @@ async def owned_cli(*argv: str, **options: Any) -> AsyncIterator[asyncio.subproc
             await _terminate(proc)
 
         pending = asyncio.create_task(cleanup())
+        cancelled = None
         while not pending.done():
             try:
                 await asyncio.shield(pending)
-            except asyncio.CancelledError:
-                continue
+            except asyncio.CancelledError as exc:
+                cancelled = exc
         pending.result()
+        if cancelled is not None:
+            raise cancelled
         raise
