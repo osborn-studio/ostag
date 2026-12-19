@@ -167,6 +167,7 @@ class Settings:
     feishu_verification_token: str = ""
     feishu_encrypt_key: str = ""
     feishu_use_websocket: bool = True
+    feishu_ws_inbox_enabled: bool = False
     feishu_chat_stop_enabled: bool = False
     feishu_chat_reactions_enabled: bool = False
     feishu_chat_stream_enabled: bool = False
@@ -596,6 +597,7 @@ def load_settings(config_path: str | None = None, **overrides: object) -> Settin
         feishu_verification_token=os.getenv("FEISHU_VERIFICATION_TOKEN", ""),
         feishu_encrypt_key=os.getenv("FEISHU_ENCRYPT_KEY", ""),
         feishu_use_websocket=_bool("FEISHU_USE_WEBSOCKET", True),
+        feishu_ws_inbox_enabled=_bool("FEISHU_WS_INBOX_ENABLED", False),
         feishu_chat_stop_enabled=_bool("FEISHU_CHAT_STOP_ENABLED", False),
         feishu_chat_reactions_enabled=_bool("FEISHU_CHAT_REACTIONS_ENABLED", False),
         feishu_chat_stream_enabled=_bool("FEISHU_CHAT_STREAM_ENABLED", False),
