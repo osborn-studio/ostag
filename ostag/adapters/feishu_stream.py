@@ -62,13 +62,15 @@ class FeishuCardStream:
             self.disabled = True
             logging.getLogger(__name__).warning("Feishu card preview unavailable")
 
+    def delivery_timeout(self, answer: str) -> float:
+        # Each additional page has two independently bounded five-second calls.
+        return 45 + 10 * (max(0, len(answer) - 1) // PAGE) if self.card else 45
+
     async def finish(self, text: str) -> bool:
         if self.closed:
             return False
         self.closed = True
         await self.flush()
-        if self.sending:
-            raise TransportError("Card reply unconfirmed")
         if not self.card:
             return False
         # Only the first page streams. Tool calls may replace provisional text,
@@ -82,6 +84,10 @@ class FeishuCardStream:
                 "settings": json.dumps({"config": {"streaming_mode": False}}),
                 "sequence": self.sequence,
             })
+        if self.sending:
+            # The original reply may be visible. Seal it by ID, but never
+            # claim successful delivery or send additional pages without an ACK.
+            raise TransportError("Card reply unconfirmed")
         for start in range(PAGE, len(text), PAGE):
             await self._send(text[start:start + PAGE], streaming=False)
         return True
@@ -105,6 +111,7 @@ class FeishuCardStream:
         card_id = created.get("card_id")
         if not isinstance(card_id, str) or not card_id:
             raise TransportError("Card ID missing")
+        self.card = "cardkit/v1/cards/" + quote(card_id, safe="")
         self.sending = True
         reply = await self._api("POST", self.reply_path, {
             "msg_type": "interactive",
@@ -113,7 +120,6 @@ class FeishuCardStream:
         if not reply.get("message_id"):
             raise TransportError("Card message ID missing")
         self.sending = False
-        self.card = "cardkit/v1/cards/" + quote(card_id, safe="")
         self.sent = text
 
     async def _update(self, text: str) -> None:

@@ -338,7 +338,7 @@ class OSTagRunner:
 
         if deliver:
             try:
-                async with asyncio.timeout(45):
+                async with asyncio.timeout(stream.delivery_timeout(reply.text) if stream else 45):
                     await deliver(reply)
             except (Exception, asyncio.CancelledError) as exc:
                 # A lost acknowledgement may follow a successful send. Never

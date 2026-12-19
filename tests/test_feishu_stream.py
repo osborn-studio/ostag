@@ -7,7 +7,8 @@ from pathlib import Path
 import pytest
 
 from ostag.adapters.feishu import FeishuAdapter
-from ostag.adapters.feishu_stream import PAGE
+from ostag.adapters.feishu_stream import PAGE, FeishuCardStream
+from ostag.config import Settings
 from ostag.core.runner import OSTagRunner
 from ostag.work_monitor.transport import TransportError
 from tests.test_chat_terminal import cli_runner, terminal, wait_for_file
@@ -93,6 +94,14 @@ CARD = ("interactive", {"type": "card", "data": {"card_id": "c1"}})
 CLOSED = {"config": {"streaming_mode": False}}
 
 
+def test_delivery_deadline_accounts_for_two_requests_per_continuation():
+    stream = FeishuCardStream(FeishuAdapter(Settings()), "message")
+    assert stream.delivery_timeout("a" * (PAGE * 8)) == 45
+    stream.card = "cardkit/v1/cards/1"
+    assert stream.delivery_timeout("a" * PAGE) == 45
+    assert stream.delivery_timeout("a" * (PAGE * 8)) == 115
+
+
 async def test_first_chunk_tool_boundary_coalescing_and_authoritative_answer(tmp_path):
     code = CLAUDE + after(tmp_path, "visible") + """
 text("B")
@@ -134,7 +143,9 @@ async def test_fallback_only_before_visible_delivery(tmp_path, mode):
         if mode == "lost":
             with pytest.raises(TransportError):
                 await adapter._handle_live_event(raw, runner)
-            assert calls == [("card_json", True, "A"), CARD]
+            assert calls == [
+                ("card_json", True, "A"), CARD, ("update", 1, "answer"), ("close", 2, CLOSED),
+            ]
             assert terminal(runner, runner.last_run_id) == "unknown"
         else:
             await adapter._handle_live_event(raw, runner)
@@ -160,6 +171,41 @@ print(json.dumps({{"type":"turn.completed"}}))
             ("card_json", True, "字" * PAGE), CARD, ("close", 1, CLOSED),
             ("card_json", False, "字" * PAGE), CARD, ("card_json", False, "字"), CARD,
         ]
+
+
+async def test_skip_noisy_and_oversized_cli_records(tmp_path):
+    code = CLAUDE + """
+print("CLI warning, not a protocol event")
+print("null")
+emit({"type":"user","message":{"content":[{"type":"tool_result","content":"x"*1_200_000}]}})
+sys.stdout.buffer.write(b"\\xff\\xfe\\n")
+sys.stdout.buffer.flush()
+print("x"*1_200_000, end="", flush=True)
+text("must not parse suffix")
+text("B")
+tool()
+done("AB")
+"""
+    async with session(tmp_path, code) as (adapter, runner, raw, calls):
+        await adapter._handle_live_event(raw, runner)
+        assert calls == [
+            ("card_json", True, "A"), CARD, ("update", 1, "AB"), ("close", 2, CLOSED),
+        ]
+        assert terminal(runner, runner.last_run_id) == "succeeded"
+
+
+async def test_cli_stderr_tail_is_drained_and_only_recorded_redacted(tmp_path):
+    code = CLAUDE + """
+print("x"*200_000, file=sys.stderr)
+print("missing executable FEISHU_APP_SECRET=private123", file=sys.stderr)
+raise SystemExit(2)
+"""
+    async with session(tmp_path, code) as (adapter, runner, raw, calls):
+        await adapter._handle_live_event(raw, runner)
+        error = json.loads((tmp_path / "audit.log").read_text())["error"]
+        assert "missing executable" in error and "private123" not in error
+        assert "missing executable" not in str(calls)
+        assert terminal(runner, runner.last_run_id) == "failed"
 
 
 async def test_openai_sdk_streams_before_completion(tmp_path, monkeypatch):
