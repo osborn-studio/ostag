@@ -16,6 +16,7 @@ from typing import Any, Protocol, runtime_checkable
 
 from ostag.core.frozen_custody import deny_retired
 from ostag.core.effects import PendingEffect
+from ostag.core.event import ChatReply
 
 from ostag.config import Settings
 from ostag.core.channel_brain import ChannelBrainStore, ChannelPolicy
@@ -405,12 +406,32 @@ class ApprovalService:
         platform: str = "",
     ) -> str:
         """Chat-facing wrapper: always returns a reply string."""
+        reply = await self.chat_reply(
+            command, principal=principal, actor_id=actor_id, chat_id=chat_id, platform=platform
+        )
+        return reply.text
+
+    async def chat_reply(
+        self, command: ReceiptCommand, *, strict: bool = False, **identity: Any,
+    ) -> ChatReply:
         try:
-            result = await self.execute(
-                command, principal=principal, actor_id=actor_id, chat_id=chat_id, platform=platform
-            )
+            result = await self.execute(command, **identity)
         except SchemaError as exc:
-            return f"OS Tag 无法执行 {command.verb}：{exc}。{exc.recovery_hint}"
+            if strict and exc.code == "apply_failed":
+                return ChatReply.unknown(exc.code)
+            return ChatReply(
+                f"OS Tag 无法执行 {command.verb}：{exc}。{exc.recovery_hint}", "failed", exc.code
+            )
+        if "pending_effect" in result:
+            receipt = ActionReceipt.from_dict(result["action"])
+            return ChatReply(
+                f"操作结果待核验，尚未确认执行完成。请勿重复执行 {receipt.action_id}。",
+                "unknown", "pending_effect",
+            )
+        return ChatReply(self._render_result(command, result))
+
+    @staticmethod
+    def _render_result(command: ReceiptCommand, result: dict[str, Any]) -> str:
         if "run" in result:
             run = result["run"]
             note = result.get("note", "")
@@ -432,8 +453,6 @@ class ApprovalService:
                 f"这是高风险操作，还需 {remaining} 位其他审批人回复 "
                 f"approve {receipt.action_id}。\n{render_receipt_text(receipt)}"
             )
-        if "pending_effect" in result:
-            return f"操作结果待核验，尚未确认执行完成。请勿重复执行 {receipt.action_id}。"
         verb_labels = {"approve": "已批准", "reject": "已拒绝", "apply": "已执行"}
         prefix = verb_labels.get(command.verb, command.verb)
         return f"{prefix} {receipt.action_id}。\n{render_receipt_text(receipt)}"

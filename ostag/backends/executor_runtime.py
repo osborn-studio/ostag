@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Callable, Literal
 
 from ostag.backends.base import BackendError
+from ostag.backends.process import owned_cli
 from ostag.config import Settings
 from ostag.core.safety import scrub_environment
 
@@ -169,13 +170,6 @@ async def _run_process(
     env_scrub_extra: tuple[str, ...],
     environment: dict[str, str] | None = None,
 ) -> str:
-    proc = await asyncio.create_subprocess_exec(
-        *argv,
-        env=scrub_environment(environment, extra=env_scrub_extra),
-        stdin=asyncio.subprocess.PIPE if stdin is not None else None,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
     total_bytes = 0
 
     async def read_bounded(stream: asyncio.StreamReader) -> bytes:
@@ -198,24 +192,28 @@ async def _run_process(
             finally:
                 proc.stdin.close()
         assert proc.stdout is not None and proc.stderr is not None
-        stdout, stderr = await asyncio.gather(
-            read_bounded(proc.stdout), read_bounded(proc.stderr)
-        )
+        readers = [asyncio.create_task(read_bounded(stream)) for stream in (proc.stdout, proc.stderr)]
+        try:
+            stdout, stderr = await asyncio.gather(*readers)
+        finally:
+            for reader in readers:
+                reader.cancel()
+            await asyncio.gather(*readers, return_exceptions=True)
         await proc.wait()
         return stdout, stderr
 
     try:
-        stdout, stderr = await asyncio.wait_for(exchange(), timeout=timeout_seconds)
+        async with owned_cli(
+            *argv,
+            env=scrub_environment(environment, extra=env_scrub_extra),
+            stdin=asyncio.subprocess.PIPE if stdin is not None else None,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        ) as proc:
+            async with asyncio.timeout(timeout_seconds):
+                stdout, stderr = await exchange()
     except TimeoutError as exc:
-        if proc.returncode is None:
-            proc.kill()
-            await proc.wait()
         raise BackendError(f"Executor timed out after {timeout_seconds:g}s.") from exc
-    except BackendError:
-        if proc.returncode is None:
-            proc.kill()
-            await proc.wait()
-        raise
     if proc.returncode != 0:
         raise BackendError(f"Executor exited with status {proc.returncode}.")
     return stdout.decode("utf-8", errors="replace").strip()
@@ -229,19 +227,22 @@ class ExecutorRuntime:
         self.max_output_bytes = max_output_bytes
 
     async def run(self, prompt: str, *, resume_session_id: str | None = None) -> str:
+        output = await self.run_raw(prompt, resume_session_id=resume_session_id)
+        return output or "Executor finished without output."
+
+    async def run_raw(self, prompt: str, *, resume_session_id: str | None = None) -> str:
         manifest = self.profile.manifest
         if not manifest.enabled:
             raise BackendError(f"Executor {manifest.executor_id} is disabled.")
         argv = self.profile.build_argv(prompt, resume_session_id)
         stdin = prompt.encode("utf-8") if manifest.prompt_transport == "stdin" else None
-        output = await _run_process(
+        return await _run_process(
             argv,
             stdin=stdin,
             timeout_seconds=manifest.timeout_seconds,
             max_output_bytes=self.max_output_bytes,
             env_scrub_extra=self.profile.env_scrub_extra,
         )
-        return output or "Executor finished without output."
 
 
 @dataclass(frozen=True)

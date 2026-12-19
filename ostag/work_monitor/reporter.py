@@ -364,6 +364,7 @@ class Reporter:
                 "succeeded": "task.completed",
                 "failed": "task.failed",
                 "cancelled": "task.cancelled",
+                "unknown": "task.blocked",
             }.get(status),
         }
         kind = mapping.get(event_type)
@@ -371,6 +372,8 @@ class Reporter:
             return None
         intent = run.get("intent", {}) if isinstance(run.get("intent"), dict) else {}
         summary_source = payload.get("detail") or payload.get("summary")
+        if event_type == "run_finished" and status == "unknown":
+            summary_source = "结果不明，请核对后再操作。"
         receipt = payload.get("receipt", {}) if isinstance(payload.get("receipt"), dict) else {}
         summary_source = summary_source or receipt.get("summary") or status
         title = intent.get("raw_text") or f"OStag run {record.get('run_id', '')}"

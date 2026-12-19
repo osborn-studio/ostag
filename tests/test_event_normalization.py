@@ -283,7 +283,7 @@ async def test_feishu_reply_includes_required_message_type(monkeypatch, tmp_path
 
     async def fake_to_thread(func, req):
         captured["body"] = req.data
-        return {"ok": True}
+        return {"code": 0, "data": {"message_id": "om_reply"}}
 
     config = load_settings(
         None,

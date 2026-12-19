@@ -22,7 +22,7 @@ from typing import Any, Awaitable, Callable
 from ostag.config import Settings
 from ostag.core.receipts import is_stale, mark_stale, render_receipt_text
 from ostag.core.run_ledger import RunLedger
-from ostag.core.schemas import ActionReceipt, SchemaError, utc_now_iso
+from ostag.core.schemas import TERMINAL_RUN_STATUSES, ActionReceipt, SchemaError, utc_now_iso
 
 Sender = Callable[[str, str], Awaitable[None]]
 
@@ -104,7 +104,7 @@ class FollowUpService:
             snapshot = self.ledger.run_status(run_id)
         except SchemaError:
             return "cancel", f"run {run_id} not found"
-        if snapshot.get("status") in ("succeeded", "failed", "cancelled"):
+        if snapshot.get("status") in TERMINAL_RUN_STATUSES:
             return "cancel", f"run already {snapshot.get('status')}"
         message = (
             f"跟进提醒（触发原因：{entry.get('reason', 'continue')}）："

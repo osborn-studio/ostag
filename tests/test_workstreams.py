@@ -158,6 +158,11 @@ def test_projection_derives_completion_only_from_child_runs_and_evidence(tmp_pat
     assert complete.state == "completed"
     assert complete.missing_evidence == ()
     assert blocked.state == "blocked"
+    assert store.project(
+        workstream.workstream_id,
+        run_statuses={"run_1": "unknown", "run_2": "succeeded"},
+        evidence_by_run={},
+    ).state == "blocked"
 
 
 def test_store_recovers_workstream_and_children_after_restart(tmp_path: Path) -> None:

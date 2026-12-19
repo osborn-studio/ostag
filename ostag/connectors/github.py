@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlparse
 
+from ostag.backends.process import owned_cli
 from ostag.config import Settings
 from ostag.core.safety import scrub_environment
 from ostag.core.provider_evidence import (
@@ -119,16 +120,16 @@ class GhCLI:
         self.config = config
 
     async def run(self, *args: str) -> str:
-        proc = await asyncio.create_subprocess_exec(
+        async with owned_cli(
             self.config.gh_bin,
             *args,
             env=scrub_environment(extra=self.config.env_scrub_extra),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-        )
-        stdout, stderr = await asyncio.wait_for(
-            proc.communicate(), timeout=self.config.auto_base_cli_timeout_seconds
-        )
+        ) as proc:
+            stdout, stderr = await asyncio.wait_for(
+                proc.communicate(), timeout=self.config.auto_base_cli_timeout_seconds
+            )
         out = stdout.decode("utf-8", errors="replace").strip()
         err = stderr.decode("utf-8", errors="replace").strip()
         if proc.returncode != 0:

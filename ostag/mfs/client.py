@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 
+from ostag.backends.process import owned_cli
 from ostag.config import Settings
 from ostag.core.safety import scrub_environment
 from ostag.mfs.helpers import build_mfs_search_command
@@ -22,13 +23,13 @@ class MFSClient:
         for scope in self.config.mfs_allowed_scopes:
             cmd = build_mfs_search_command(self.config, query, scope)
             try:
-                proc = await asyncio.create_subprocess_exec(
+                async with owned_cli(
                     *cmd,
                     env=scrub_environment(extra=self.config.env_scrub_extra),
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
-                )
-                stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=15)
+                ) as proc:
+                    stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=15)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("MFS search failed for scope %s: %s", scope, exc)
                 continue
