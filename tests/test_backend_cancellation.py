@@ -76,6 +76,14 @@ async def test_successful_child_output_is_preserved(
 
 
 @pytest.mark.parametrize("kind", ["claude", "codex", "runtime"])
+async def test_empty_output_is_preserved_for_the_caller(
+    kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend = _backend(kind, tmp_path, monkeypatch, "pass")
+    assert await backend.run("hello") == ""
+
+
+@pytest.mark.parametrize("kind", ["claude", "codex", "runtime"])
 async def test_stop_signals_group_then_kills_stubborn_descendant(
     kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

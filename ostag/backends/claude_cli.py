@@ -37,8 +37,6 @@ class ClaudeCLIBackend:
             raise BackendError(
                 f"Claude CLI exited {proc.returncode}: {(err or out)[-3000:]}"
             )
-        if not out:
-            raise BackendError("Claude CLI finished without output.")
         return out
 
 

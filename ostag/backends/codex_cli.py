@@ -35,8 +35,6 @@ class CodexCLIBackend:
             raise BackendError(
                 f"Codex CLI exited {proc.returncode}: {(err or out)[-3000:]}"
             )
-        if not out:
-            raise BackendError("Codex CLI finished without output.")
         return out
 
 

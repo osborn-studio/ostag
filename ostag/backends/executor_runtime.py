@@ -232,16 +232,13 @@ class ExecutorRuntime:
             raise BackendError(f"Executor {manifest.executor_id} is disabled.")
         argv = self.profile.build_argv(prompt, resume_session_id)
         stdin = prompt.encode("utf-8") if manifest.prompt_transport == "stdin" else None
-        output = await _run_process(
+        return await _run_process(
             argv,
             stdin=stdin,
             timeout_seconds=manifest.timeout_seconds,
             max_output_bytes=self.max_output_bytes,
             env_scrub_extra=self.profile.env_scrub_extra,
         )
-        if not output:
-            raise BackendError("Executor finished without output.")
-        return output
 
 
 @dataclass(frozen=True)
