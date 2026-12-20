@@ -603,7 +603,7 @@ class WorkstreamStore:
         succeeded = sum(status == "succeeded" for status in statuses)
         if not runs:
             state = "admitted"
-        elif any(status in {"failed", "cancelled"} for status in statuses):
+        elif any(status in {"failed", "cancelled", "unknown", "blocked"} for status in statuses):
             state = "blocked"
         elif all(status == "succeeded" for status in statuses) and not missing:
             state = "completed"

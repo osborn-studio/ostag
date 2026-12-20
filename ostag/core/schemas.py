@@ -28,8 +28,9 @@ RUN_STATUSES = (
     "succeeded",
     "failed",
     "cancelled",
+    "unknown",
 )
-TERMINAL_RUN_STATUSES = ("succeeded", "failed", "cancelled")
+TERMINAL_RUN_STATUSES = ("succeeded", "failed", "cancelled", "unknown")
 
 RECEIPT_STATES = (
     "proposed",

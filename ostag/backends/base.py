@@ -10,3 +10,11 @@ class BackendError(RuntimeError):
 class Backend(Protocol):
     async def run(self, prompt: str) -> str:
         """Return a reply for a fully prepared OS Tag prompt."""
+
+
+class ReplyStream(Protocol):
+    def delivery_timeout(self, answer: str) -> float: ...
+
+    async def text(self, delta: str) -> None: ...
+
+    async def flush(self) -> None: ...

@@ -27,6 +27,50 @@ The release is acceptable when tests pass and the command prints
 6. Start: `python -m ostag.main --platform feishu --live`.
 7. Mention the bot in a group and verify audit logs.
 
+### Optional Feishu group history pilot
+
+Keep `FEISHU_CHAT_HISTORY_ENABLED=false` and `FEISHU_CHAT_HISTORY_GROUP_IDS=`
+unless an administrator has approved specific internal groups. Use a single
+WebSocket consumer (`FEISHU_USE_WEBSOCKET=true`) with the locked SDK. Only use
+groups where all members can see the same messages and the configured AI
+backend is approved to process those messages.
+
+1. Add the bot to each approved group. In the Feishu console, request
+   `im:message:readonly` (or the existing `im:message`) and the sensitive
+   `im:message.group_msg` for [chat history](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/message/list),
+   `im:chat.members:read` for the [member list](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/chat-members/get)
+   and `im:chat.members:bot_access` for bot membership events. Feishu's group
+   message permission extends beyond the local allowlist. Limit the bot's group
+   membership accordingly. OStag uses the app token and never grants scopes.
+2. Subscribe to `im.message.receive_v1`, `im.chat.member.user.added_v1`,
+   `im.chat.member.user.deleted_v1`, `im.chat.member.user.withdrawn_v1`,
+   `im.chat.member.bot.added_v1` and `im.chat.member.bot.deleted_v1`. Publish
+   the approved app settings before enabling the pilot.
+3. Set `FEISHU_CHAT_HISTORY_GROUP_IDS` to comma-separated exact chat IDs
+   such as `oc_a,oc_b` and set `FEISHU_CHAT_HISTORY_ENABLED=true`. Restart
+   the bridge. Set the switch back to false and restart to disable the pilot.
+
+Only generic Q&A with a verified bot mention can read history. A matching join
+on this connection and a current open ID on the first 100-member page are both
+required. Kimi CLI always skips history. Claude CLI and Codex CLI skip history
+when their respective unsafe mode is enabled.
+Old members, missing join evidence, known exits, ambiguous rejoins,
+restarts, connection gaps and failed checks fall back to the current message.
+Malformed membership events invalidate evidence only in the identified group.
+Feishu's member list has no join time. A silently lost exit **and** rejoin
+cannot be detected from the list alone. Disable the pilot on suspected event
+loss. Other groups and direct messages use the current message without adding
+a history notice.
+
+The reader takes one page each from the current thread (when present) and
+recent group messages within a four-second budget. Feishu cannot time-filter
+thread responses. OStag filters locally before decoding text, using only
+messages after the observed join and before the request, within 30 minutes.
+It sends at most 20 text excerpts and 4,000 characters in total, prioritizing
+the thread. In approved groups, replies show counts and the earliest included
+time in Beijing time, or state that no chat history was used. History is never
+used to route commands or authorize writes.
+
 ## Release Check
 
 Run this before each deployment:

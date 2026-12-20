@@ -104,6 +104,14 @@ def build_parser() -> argparse.ArgumentParser:
     runs_list.add_argument("--json", action="store_true")
     runs_list.add_argument("--config")
 
+    inbox = subparsers.add_parser("feishu-inbox", help="Inspect local Feishu WebSocket dispatches.")
+    inbox_sub = inbox.add_subparsers(dest="inbox_command", required=True)
+    unknown = inbox_sub.add_parser(
+        "unknown", help="List unconfirmed dispatches, including any still in flight, without replay.",
+    )
+    unknown.add_argument("--json", action="store_true")
+    unknown.add_argument("--config")
+
     context = subparsers.add_parser("context", help="Inspect run context packets.")
     context_sub = context.add_subparsers(dest="context_command", required=True)
     context_export = context_sub.add_parser(
@@ -617,6 +625,23 @@ async def main_async(argv: list[str] | None = None) -> int:
         return run_memory_command(args)
     if args.command == "run":
         return await run_submit_command(args)
+    if args.command == "feishu-inbox":
+        import sqlite3
+
+        from ostag.adapters.feishu_inbox import list_unknown
+
+        config = load_settings(args.config, dry_run=True)
+        if not config.feishu_app_id:
+            _emit({"error": "FEISHU_APP_ID is required"}, as_json=args.json)
+            return 1
+        path = config.run_ledger_path.with_name("feishu-inbox.sqlite3")
+        try:
+            rows = list_unknown(path, config.feishu_app_id)
+        except (sqlite3.Error, OSError):
+            _emit({"error": "Feishu inbox unavailable"}, as_json=args.json)
+            return 1
+        _emit({"unknown": rows}, as_json=args.json)
+        return 0
     if args.command == "connector" and args.connector_command == "evidence":
         return await run_provider_evidence_command(args)
     if args.command in ("status", "ledger", "artifacts", "connector", "runs", "context"):

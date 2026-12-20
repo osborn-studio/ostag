@@ -215,6 +215,30 @@ async def test_apply_executor_failure_marks_failed(tmp_path: Path) -> None:
     assert ledger.get_receipt(receipt.action_id).state == "failed"
 
 
+@pytest.mark.parametrize("mode", ["legacy", "strict", "wrapper"])
+async def test_apply_failure_reply_respects_chat_mode(tmp_path, mode):
+    class FileExecutor:
+        async def apply(self, receipt):
+            return (tmp_path / "missing" / receipt.action_id).read_text()
+
+    service, ledger = _service(
+        tmp_path, executors={"dingtalk_ai_table": FileExecutor()}, apply_enabled=True,
+    )
+    receipt = _receipt()
+    identity = {"actor_id": "dev", "chat_id": "chat1"}
+    service.propose(receipt, chat_id="chat1")
+    await service.execute(ReceiptCommand("approve", "1"), **identity)
+    command = ReceiptCommand("apply", receipt.action_id)
+    if mode == "wrapper":
+        text = await service.handle_text_command(command, **identity)
+    else:
+        reply = await service.chat_reply(command, strict=mode == "strict", **identity)
+        assert reply.status == ("unknown" if mode == "strict" else "failed")
+        text = reply.text
+    assert ("结果不明" if mode == "strict" else "OS Tag 无法执行 apply") in text
+    assert ledger.get_receipt(receipt.action_id).state == "failed"
+
+
 async def test_stale_receipt_is_marked_and_refused(tmp_path: Path) -> None:
     service, ledger = _service(tmp_path, receipt_ttl_seconds=1)
     old_time = (datetime.now(UTC) - timedelta(hours=1)).isoformat(timespec="seconds")
