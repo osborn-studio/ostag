@@ -5,7 +5,7 @@ Each file lists what `drive.py` checks and the expected values. Status words: PA
 | feature | file | checks |
 |---|---|---|
 | ci-gates | [ci-gates.md](ci-gates.md) | the CI and release-check steps that can run offline |
-| cli | [cli.md](cli.md) | the operator CLI on the mock backend |
+| cli | [cli.md](cli.md) | the operator CLI on the mock backend, including `feishu-inbox unknown` |
 | governance | [governance.md](governance.md) | permission gate and fail-closed writes |
 | meeting | [meeting.md](meeting.md) | meeting preview and collect |
 | work-monitor | [work-monitor.md](work-monitor.md) | the central service, over HTTP |
@@ -22,6 +22,7 @@ Ports: monitor 18841 (loopback). Identities and secrets are synthetic and live i
 - `scripts/copilot_relay_smoke.sh` and the osstack cross-repo smoke (need sibling checkouts outside this repo).
 - Live connector smokes for feishu, dingtalk, github, gitlab (real credentials, network).
 - Real Feishu / Lark / DingTalk / Slack / Telegram event delivery, cards and button callbacks.
+- The opt-in Feishu chat features from PRs #36-#40 on a live Feishu connection: durable WebSocket inbox (`FEISHU_WS_INBOX_ENABLED`), `/stop` / 停止 (`FEISHU_CHAT_STOP_ENABLED`), group-mention reactions (`FEISHU_CHAT_REACTIONS_ENABLED`), CardKit streaming (`FEISHU_CHAT_STREAM_ENABLED`) and the group history pilot (`FEISHU_CHAT_HISTORY_ENABLED` + `FEISHU_CHAT_HISTORY_GROUP_IDS`). All default off; their offline behaviour is covered by the unit suite under `ci-gates`. The read-only `ostag feishu-inbox unknown` CLI is driven under `cli`.
 - Governed writes applied against real GitHub / GitLab / Feishu Base (`lark-cli` / `gh` sessions).
 - `meeting collect` against real GitHub and Feishu with the DeepSeek-written Brief.
 - `codex_cli` / `claude_cli` / `kimi_cli` / `openai_api` executors, Brief production activation, the ambient monitor on live chat.

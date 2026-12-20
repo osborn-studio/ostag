@@ -17,3 +17,9 @@ Runs `ostag` from `$RUN_DIR/cli` under a minimal environment (mock backend, no c
 | `budget status` | unlimited, run cost 0 |
 | `audit export` | lists the run |
 | `channel policy set` then `show` | grant and budget round-trip; no leak to another channel |
+| `feishu-inbox unknown --json` without `FEISHU_APP_ID` | exit 1, `{"error": "FEISHU_APP_ID is required"}` |
+| `feishu-inbox unknown --json` with `FEISHU_APP_ID=cli_synthetic`, no inbox file | exit 0, `{"unknown": []}`; no file created |
+| same, with a synthetic private (0600) `logs/feishu-inbox.sqlite3` holding unknown / handled / pending rows for this app and an unknown row for another app | exit 0; only this app's `unknown` row, metadata only (no payload); the file is unchanged |
+| same, inbox file mode 0644 | exit 1, `Feishu inbox unavailable` |
+
+`feishu-inbox unknown` (added on `main` by PR #39) reads `feishu-inbox.sqlite3` beside the run ledger (`./logs/` by default) without replaying anything. The checks run in `$RUN_DIR/cli/inbox-probe`.

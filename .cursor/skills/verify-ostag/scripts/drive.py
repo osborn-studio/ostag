@@ -243,6 +243,34 @@ def f_cli():
     rc, out, _ = ostag(["channel", "policy", "show", "--platform", "feishu", "--chat", "oc_other", "--json"], "policy-show-other")
     check(F, "the grant did not leak to another channel", "ou_alice" not in out, out[-200:])
 
+    # feishu-inbox unknown (main, PR #39): read-only listing of unconfirmed Feishu WebSocket dispatches
+    inbox_dir = CLI_DIR / "inbox-probe"; (inbox_dir / "logs").mkdir(parents=True, exist_ok=True)
+    rc, out, _ = ostag(["feishu-inbox", "unknown", "--json"], "inbox-no-app-id", cwd=inbox_dir)
+    check(F, "feishu-inbox unknown without FEISHU_APP_ID is refused (exit 1, 'FEISHU_APP_ID is required')", rc == 1 and "FEISHU_APP_ID is required" in out, f"rc={rc} {out[-200:]}")
+    rc, out, _ = ostag(["feishu-inbox", "unknown", "--json"], "inbox-no-db", cwd=inbox_dir, env={"FEISHU_APP_ID": "cli_synthetic"})
+    check(F, "feishu-inbox unknown with an app id and no inbox file lists nothing ({'unknown': []}) and creates no file", rc == 0 and jload(out) == {"unknown": []} and not (inbox_dir / "logs" / "feishu-inbox.sqlite3").exists(), f"rc={rc} {out[-200:]}")
+    import sqlite3
+    dbp = inbox_dir / "logs" / "feishu-inbox.sqlite3"
+    with sqlite3.connect(dbp) as db:
+        db.execute("CREATE TABLE inbox (id INTEGER PRIMARY KEY AUTOINCREMENT, app TEXT NOT NULL, tenant TEXT NOT NULL, event_id TEXT NOT NULL, message_id TEXT NOT NULL, payload TEXT, state TEXT NOT NULL DEFAULT 'pending', received INTEGER NOT NULL DEFAULT (unixepoch()), UNIQUE(app, tenant, event_id), UNIQUE(app, tenant, message_id))")
+        db.executemany("INSERT INTO inbox(app,tenant,event_id,message_id,payload,state) VALUES(?,?,?,?,?,?)", [
+            ("cli_synthetic", "t1", "ev_unknown", "om_unknown", None, "unknown"),
+            ("cli_synthetic", "t1", "ev_handled", "om_handled", None, "handled"),
+            ("cli_other_app", "t1", "ev_other_app", "om_other_app", None, "unknown"),
+            ("cli_synthetic", "t1", "ev_pending", "om_pending", "{}", "pending"),
+        ])
+    dbp.chmod(0o600)
+    before = hashlib.sha256(dbp.read_bytes()).hexdigest()
+    rc, out, _ = ostag(["feishu-inbox", "unknown", "--json"], "inbox-rows", cwd=inbox_dir, env={"FEISHU_APP_ID": "cli_synthetic"})
+    rows = (jload(out) or {}).get("unknown")
+    ids = [x.get("event_id") for x in rows] if isinstance(rows, list) else None
+    check(F, "feishu-inbox unknown lists only this app's unknown dispatches (not handled, pending or another app's), metadata only", rc == 0 and ids == ["ev_unknown"] and "payload" not in rows[0], f"rc={rc} {out[-300:]}")
+    check(F, "feishu-inbox unknown did not modify the inbox file (read-only, no replay)", hashlib.sha256(dbp.read_bytes()).hexdigest() == before, "inbox file changed")
+    dbp.chmod(0o644)
+    rc, out, _ = ostag(["feishu-inbox", "unknown", "--json"], "inbox-not-private", cwd=inbox_dir, env={"FEISHU_APP_ID": "cli_synthetic"})
+    check(F, "feishu-inbox unknown refuses an inbox file that is not private (mode 0644): exit 1, 'Feishu inbox unavailable'", rc == 1 and "Feishu inbox unavailable" in out, f"rc={rc} {out[-200:]}")
+    dbp.chmod(0o600)
+
 # ================================================================= governance
 def f_governance():
     F = "governance"
@@ -378,14 +406,14 @@ def f_monitor_loop():
     rc, out, _ = ostag(["monitor", "reporter", "status", "--json"], "loop-status", env=env)
     d = jload(out) or {}
     check(F, "reporter status: enabled, instance local-c, nothing pending, no errors", d.get("enabled") is True and d.get("instance_id") == "local-c" and d.get("pending_events") == 0 and d.get("error_count") == 0, out[-300:])
-    s, _, b, board = human("/v1/board", ADMIN)
+    s, _, b, board = human("/v1/board?page_size=100", ADMIN)
     card = tasks_of(board).get(run_id)
     check(F, "the central board shows that run as a done card from instance local-c with the request as its title", s == 200 and card and card.get("status") == "done" and card.get("instance_id") == "local-c" and uniq in card.get("title", ""), f"{s} {card} board={[(k, c.get('instance_id')) for k, c in tasks_of(board).items()][:12]}")
     s, _, b, d = human("/v1/instances", ADMIN)
     check(F, "the central monitor lists local-c as an instance", s == 200 and "local-c" in b.decode(), f"{s}")
     rc, out, _ = ostag(["monitor", "reporter", "run-once", "--json"], "loop-run-once-2", env=env)
     d = jload(out) or {}
-    s, _, b, board = human("/v1/board", ADMIN)
+    s, _, b, board = human("/v1/board?page_size=100", ADMIN)
     n = sum(1 for k in tasks_of(board) if k == run_id)
     check(F, "a second run-once does not duplicate the card", rc == 0 and n == 1, f"rc={rc} n={n}")
 
