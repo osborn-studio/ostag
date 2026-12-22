@@ -1,4 +1,4 @@
-"""Offline checks for the isolated Feishu P0 rehearsal. Never load .env or call Feishu."""
+"""Offline checks for a dedicated Feishu P0 app. Never load .env or call Feishu."""
 
 import argparse
 import json
@@ -36,18 +36,24 @@ PROFILE = {
     "FEISHU_CHAT_STOP_ENABLED": "true",
     "FEISHU_CHAT_REACTIONS_ENABLED": "true",
     "FEISHU_CHAT_STREAM_ENABLED": "true",
-    "FEISHU_CHAT_HISTORY_ENABLED": "true",
 }
 
 
-def preflight(env):
+def preflight(env, phase=1):
     invalid = [key for key, value in PROFILE.items() if env.get(key) != value]
+    history = phase == 2
+    if env.get("FEISHU_CHAT_HISTORY_ENABLED") != ("true" if history else "false"):
+        invalid.append("FEISHU_CHAT_HISTORY_ENABLED")
+    # Require an explicit empty value in phase 1. Never infer the phase from a group ID.
+    groups = env.get("FEISHU_CHAT_HISTORY_GROUP_IDS")
+    valid_groups = re.fullmatch(r"oc_[a-zA-Z0-9]+", groups or "") if history else groups == ""
+    if not valid_groups:
+        invalid.append("FEISHU_CHAT_HISTORY_GROUP_IDS")
     if not os.access(PROFILE["CLAUDE_BIN"], os.X_OK):
         invalid.append("fixture executable")
     for key, pattern in (
         ("FEISHU_APP_ID", r"cli_[a-zA-Z0-9]+"),
         ("FEISHU_APP_SECRET", r"[^\s<>$]+"),
-        ("FEISHU_CHAT_HISTORY_GROUP_IDS", r"oc_[a-zA-Z0-9]+"),
     ):
         value = env.get(key, "")
         if not re.fullmatch(pattern, value) or value.lower() in {
@@ -105,18 +111,22 @@ def verify(ledger, app, cases, expected):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--phase", type=int, choices=(1, 2), default=1,
+        help="1 (default) requires history off, 2 requires one approved history group",
+    )
     parser.add_argument("--expect", choices=["succeeded", "cancelled", "failed", "unknown"])
     parser.add_argument("cases", nargs="*", help="synthetic labels from 验收 <label> ...")
     args = parser.parse_args()
     if bool(args.cases) != bool(args.expect):
         parser.error("use --expect STATUS with one or more case labels")
     try:
-        invalid = preflight(os.environ)
+        invalid = preflight(os.environ, args.phase)
         if invalid:
             print("Missing or invalid test configuration:", ", ".join(invalid), file=sys.stderr)
             return 3
         if not args.expect:
-            print("Local configuration only. Verify tenant, scopes and subscriptions manually.")
+            print(f"Phase {args.phase} local checks passed. Verify app, groups and grants manually.")
             return 0
         if verify(Path(os.environ["OSTAG_RUN_LEDGER_PATH"]), os.environ["FEISHU_APP_ID"],
                   args.cases, args.expect):

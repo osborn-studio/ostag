@@ -25,7 +25,8 @@ def check(env, *args):
 def profile(tmp_path):
     return dict(
         PROFILE, FEISHU_APP_ID="cli_local", FEISHU_APP_SECRET="example-private",
-        FEISHU_CHAT_HISTORY_GROUP_IDS="oc_local", OSTAG_MEMORY_ROOT=str(tmp_path / "memory"),
+        FEISHU_CHAT_HISTORY_ENABLED="false", FEISHU_CHAT_HISTORY_GROUP_IDS="",
+        OSTAG_MEMORY_ROOT=str(tmp_path / "memory"),
         OSTAG_RUN_LEDGER_PATH=str(tmp_path / "run_ledger.jsonl"),
         OSTAG_AUDIT_LOG=str(tmp_path / "audit.log"),
     )
@@ -46,6 +47,41 @@ def test_preflight_fails_closed_without_loading_dotenv(tmp_path, monkeypatch):
         assert "example-private" not in result.stdout + result.stderr
     assert check(env, "--expect", "succeeded", "A").returncode == 1
     assert not (tmp_path / "feishu-inbox.sqlite3").exists()
+
+
+def test_phase_one_is_default_and_never_accepts_history(tmp_path):
+    env = profile(tmp_path)
+    assert check(env, "--phase", "1").returncode == 0
+    assert check(env, "--phase", "2").returncode == 3
+    for enabled, groups in [("true", "oc_local"), ("true", ""), ("false", "oc_local"),
+                            ("false", " "), ("off", "")]:
+        invalid = dict(env, FEISHU_CHAT_HISTORY_ENABLED=enabled, FEISHU_CHAT_HISTORY_GROUP_IDS=groups)
+        assert check(invalid).returncode == 3
+        assert check(invalid, "--phase", "1", "--expect", "succeeded", "A").returncode == 3
+
+
+def test_phase_two_requires_history_and_one_exact_group(tmp_path):
+    env = dict(profile(tmp_path), FEISHU_CHAT_HISTORY_ENABLED="true",
+               FEISHU_CHAT_HISTORY_GROUP_IDS="oc_local")
+    assert check(env, "--phase", "2").returncode == 0
+    assert check(dict(env, FEISHU_CHAT_HISTORY_ENABLED="false"), "--phase", "2").returncode == 3
+    for groups in ("", "*", "oc_a,oc_b", "oc_", "<group>"):
+        result = check(dict(env, FEISHU_CHAT_HISTORY_GROUP_IDS=groups), "--phase", "2")
+        assert result.returncode == 3 and "FEISHU_CHAT_HISTORY_GROUP_IDS" in result.stderr
+
+
+@pytest.mark.parametrize("phase", ["1", "2"])
+def test_each_phase_fails_closed_for_missing_fields(tmp_path, phase):
+    env = profile(tmp_path)
+    if phase == "2":
+        env.update(FEISHU_CHAT_HISTORY_ENABLED="true", FEISHU_CHAT_HISTORY_GROUP_IDS="oc_local")
+    for key in ("FEISHU_APP_ID", "FEISHU_APP_SECRET", "FEISHU_CHAT_HISTORY_ENABLED",
+                "FEISHU_CHAT_HISTORY_GROUP_IDS"):
+        incomplete = env.copy()
+        del incomplete[key]
+        result = check(incomplete, "--phase", phase)
+        assert result.returncode == 3 and key in result.stderr
+        assert "example-private" not in result.stdout + result.stderr
 
 
 @pytest.mark.parametrize("mode, action, expected", [
@@ -74,6 +110,9 @@ async def test_rehearsal_through_local_card_and_inbox(tmp_path, mode, action, ex
     result = check(env, *args)
     assert result.returncode == 0
     assert "om_demo_message" not in result.stdout + result.stderr
+    history_env = dict(env, FEISHU_CHAT_HISTORY_ENABLED="true",
+                       FEISHU_CHAT_HISTORY_GROUP_IDS="oc_local")
+    assert check(history_env, "--phase", "2", *args).returncode == 0
     assert check(env, *args, "B").returncode == 1
     assert check(dict(env, FEISHU_APP_ID="cli_other"), *args).returncode == 1
     runner.run_ledger.record_status(runner.last_run_id, expected)
